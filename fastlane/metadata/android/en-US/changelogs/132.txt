@@ -1,0 +1,4 @@
+* Based on Xtra 2.61.1
+* Supports reverse portrait (upside-down) orientation
+* Added Sardinian translation and updated German and Galician translations
+* Updated Gradle and libraries

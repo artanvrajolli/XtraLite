@@ -4,7 +4,7 @@
 
 Xtra Lite is a lightweight Twitch player and browser for Android, based on [Xtra](https://github.com/crackededed/Xtra).
 
-Upstream base: Xtra 2.60.10 ([`0ab697de`](https://github.com/crackededed/Xtra/commit/0ab697de04799365f590f91e2dfbefc092c3ad5a)).
+Upstream base: Xtra 2.61.1 ([`aceb1efb`](https://github.com/crackededed/Xtra/commit/aceb1efb021ccba6514122a1a6bc45063e8e83e0)).
 
 </br>
 </br>
