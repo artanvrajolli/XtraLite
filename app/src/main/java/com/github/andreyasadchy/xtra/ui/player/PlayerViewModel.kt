@@ -167,8 +167,40 @@ class PlayerViewModel(
         }
     }
 
+    /** The channel's live stream while a video or clip of it plays, or null when the channel is offline. */
+    val channelLiveStream = MutableStateFlow<Stream?>(null)
+    private var channelLiveKey: String? = null
+
+    /** Checks every 5 minutes whether the channel is live, for as long as the caller keeps this running. */
+    suspend fun pollChannelLiveStream(channelId: String?, channelLogin: String?, networkLibrary: String?, helixHeaders: Map<String, String>, gqlHeaders: Map<String, String>, enableIntegrity: Boolean) {
+        val key = channelId?.takeIf { it.isNotBlank() } ?: channelLogin
+        if (key != channelLiveKey) {
+            channelLiveKey = key
+            channelLiveStream.value = null
+        }
+        while (true) {
+            try {
+                channelLiveStream.value = fetchStream(channelId, channelLogin, networkLibrary, helixHeaders, gqlHeaders, enableIntegrity)
+                    ?.takeIf { !it.id.isNullOrBlank() || it.viewerCount != null }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+            }
+            delay(5.minutes)
+        }
+    }
+
+    fun clearChannelLiveStream() {
+        channelLiveKey = null
+        channelLiveStream.value = null
+    }
+
     private suspend fun updateStreamInfo(channelId: String?, channelLogin: String?, networkLibrary: String?, helixHeaders: Map<String, String>, gqlHeaders: Map<String, String>, enableIntegrity: Boolean) {
-        stream.value = try {
+        stream.value = fetchStream(channelId, channelLogin, networkLibrary, helixHeaders, gqlHeaders, enableIntegrity)
+    }
+
+    private suspend fun fetchStream(channelId: String?, channelLogin: String?, networkLibrary: String?, helixHeaders: Map<String, String>, gqlHeaders: Map<String, String>, enableIntegrity: Boolean): Stream? {
+        return try {
             val response = graphQLRepository.loadQueryUsersStream(
                 networkLibrary = networkLibrary,
                 headers = gqlHeaders,

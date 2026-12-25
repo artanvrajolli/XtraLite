@@ -70,6 +70,7 @@ import coil3.transform.CircleCropTransformation
 import com.github.andreyasadchy.xtra.R
 import com.github.andreyasadchy.xtra.databinding.FragmentPlayerBinding
 import com.github.andreyasadchy.xtra.model.VideoQuality
+import com.github.andreyasadchy.xtra.model.ui.Stream
 import com.github.andreyasadchy.xtra.model.ui.Video
 import com.github.andreyasadchy.xtra.ui.channel.ChannelPagerFragmentDirections
 import com.github.andreyasadchy.xtra.ui.common.BaseNetworkFragment
@@ -146,6 +147,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     private val hideSleepTimerOverlay = Runnable { _binding?.sleepTimerOverlay?.visibility = View.GONE }
     private var backgroundVisible = false
     private var batteryOverlayJob: Job? = null
+    private var channelLiveJob: Job? = null
 
     private var castContext: CastContext? = null
     private val castSessionListener = object : SessionManagerListener<CastSession> {
@@ -1068,11 +1070,41 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     private fun setUpChannelPanel() {
         val service = playbackService ?: return
         with(binding) {
+            channelLiveJob?.cancel()
+            channelLiveJob = null
+            channelPanelLive.visibility = View.GONE
             if (service.type == BasePlaybackService.OFFLINE_VIDEO || (service.channelId.isNullOrBlank() && service.channelLogin.isNullOrBlank())) {
                 channelPanel.visibility = View.GONE
+                viewModel.clearChannelLiveStream()
                 return
             }
             channelPanel.visibility = View.VISIBLE
+            if (service.type == BasePlaybackService.VIDEO || service.type == BasePlaybackService.CLIP) {
+                val channelId = service.channelId
+                val channelLogin = service.channelLogin
+                val channelName = service.channelName
+                val channelImage = service.channelImage
+                channelLiveJob = viewLifecycleOwner.lifecycleScope.launch {
+                    // only checks while the player is on screen, not in the background
+                    repeatOnLifecycle(Lifecycle.State.STARTED) {
+                        launch {
+                            viewModel.channelLiveStream.collectLatest {
+                                showChannelLive(it, channelId, channelLogin, channelName, channelImage)
+                            }
+                        }
+                        viewModel.pollChannelLiveStream(
+                            channelId,
+                            channelLogin,
+                            requireContext().prefs().getString(C.NETWORK_LIBRARY, C.OKHTTP),
+                            TwitchApiHelper.getHelixHeaders(requireContext()),
+                            TwitchApiHelper.getGQLHeaders(requireContext()),
+                            requireContext().prefs().getBoolean(C.ENABLE_INTEGRITY, false),
+                        )
+                    }
+                }
+            } else {
+                viewModel.clearChannelLiveStream()
+            }
             channelPanelName.text = service.channelName ?: service.channelLogin
             val info = listOfNotNull(service.title?.takeIf { it.isNotBlank() }, service.gameName?.takeIf { it.isNotBlank() }).joinToString(" · ")
             channelPanelInfo.text = info
@@ -1159,6 +1191,52 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                     viewModel.channelVideos.collectLatest { adapter.submitData(it) }
                 }
             }
+        }
+    }
+
+    /** The "Live" row at the top of the channel panel: the streamer is live while you watch one of their videos or clips. */
+    private fun showChannelLive(stream: Stream?, channelId: String?, channelLogin: String?, channelName: String?, channelImage: String?) {
+        val binding = _binding ?: return
+        with(binding) {
+            if (stream == null) {
+                channelPanelLive.visibility = View.GONE
+                return
+            }
+            channelPanelLive.visibility = View.VISIBLE
+            channelPanelLiveTitle.text = stream.title?.trim()?.takeIf { it.isNotBlank() }
+                ?: stream.channelName ?: channelName ?: channelLogin
+            val viewers = stream.viewerCount?.let {
+                resources.getQuantityString(
+                    R.plurals.viewers,
+                    it,
+                    TwitchApiHelper.formatCount(it, requireContext().prefs().getBoolean(C.UI_TRUNCATE_VIEW_COUNT, true))
+                )
+            }
+            val info = listOfNotNull(viewers, stream.gameName?.takeIf { it.isNotBlank() }).joinToString(" · ")
+            channelPanelLiveInfo.text = info
+            channelPanelLiveInfo.visibility = if (info.isNotEmpty()) View.VISIBLE else View.GONE
+            val watchLive = View.OnClickListener {
+                // the fallback lookup only returns the stream id and viewers, so fill in the channel from the video
+                (requireActivity() as MainActivity).startStream(
+                    Stream(
+                        id = stream.id,
+                        channelId = stream.channelId ?: channelId,
+                        channelLogin = stream.channelLogin ?: channelLogin,
+                        channelName = stream.channelName ?: channelName,
+                        channelImageURL = stream.channelImageURL ?: channelImage,
+                        gameId = stream.gameId,
+                        gameSlug = stream.gameSlug,
+                        gameName = stream.gameName,
+                        title = stream.title,
+                        thumbnailURL = stream.thumbnailURL,
+                        createdAt = stream.createdAt,
+                        viewerCount = stream.viewerCount,
+                        tags = stream.tags,
+                    )
+                )
+            }
+            channelPanelLive.setOnClickListener(watchLive)
+            channelPanelWatchLive.setOnClickListener(watchLive)
         }
     }
 
