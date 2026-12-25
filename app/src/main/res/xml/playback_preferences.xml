@@ -32,6 +32,16 @@
         app:iconSpaceReserved="false"
         app:singleLineTitle="false" />
 
+    <ListPreference
+        android:defaultValue="mute"
+        android:entries="@array/adAudioModeEntries"
+        android:entryValues="@array/adAudioModeValues"
+        android:key="player_ad_audio_mode"
+        android:summary="%s"
+        android:title="@string/player_ad_audio_mode"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
     <EditTextPreference
         android:defaultValue="av1,h265,h264"
         android:key="token_supported_codecs"

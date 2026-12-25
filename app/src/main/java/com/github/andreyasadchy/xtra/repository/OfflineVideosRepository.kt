@@ -30,6 +30,10 @@ class OfflineVideosRepository(
         offlineVideosDao.getWaitingDownloads()
     }
 
+    suspend fun getDownloadedList() = withContext(Dispatchers.IO) {
+        offlineVideosDao.getDownloadedList()
+    }
+
     suspend fun getByUserId(id: String) = withContext(Dispatchers.IO) {
         offlineVideosDao.getByUserId(id)
     }

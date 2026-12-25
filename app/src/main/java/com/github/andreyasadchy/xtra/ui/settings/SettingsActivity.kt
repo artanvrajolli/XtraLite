@@ -67,12 +67,15 @@ import com.github.andreyasadchy.xtra.ui.common.IntegrityDialog
 import com.github.andreyasadchy.xtra.ui.settings.SettingsViewModel.Companion.SettingsViewModelFactory
 import com.github.andreyasadchy.xtra.util.AppIcons
 import com.github.andreyasadchy.xtra.util.C
+import com.github.andreyasadchy.xtra.util.PassiveFeatures
 import com.github.andreyasadchy.xtra.util.TwitchApiHelper
 import com.github.andreyasadchy.xtra.util.applyTheme
 import com.github.andreyasadchy.xtra.util.getAlertDialogBuilder
 import com.github.andreyasadchy.xtra.util.prefs
 import com.github.andreyasadchy.xtra.util.tokenPrefs
 import com.google.android.material.appbar.AppBarLayout
+import com.google.android.material.timepicker.MaterialTimePicker
+import com.google.android.material.timepicker.TimeFormat
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -362,6 +365,34 @@ class SettingsActivity : AppCompatActivity() {
                 )
                 true
             }
+            val bindQuietHourPref: (String, Int) -> Unit = { key, defaultMinutes ->
+                findPreference<Preference>(key)?.apply {
+                    val is24h = android.text.format.DateFormat.is24HourFormat(requireContext())
+                    val current = requireContext().prefs().getInt(key, defaultMinutes)
+                    summary = PassiveFeatures.formatMinutesOfDay(current, is24h)
+                    setOnPreferenceClickListener { pref ->
+                        val saved = requireContext().prefs().getInt(key, defaultMinutes)
+                        val picker = MaterialTimePicker.Builder()
+                            .setTimeFormat(if (android.text.format.DateFormat.is24HourFormat(requireContext())) TimeFormat.CLOCK_24H else TimeFormat.CLOCK_12H)
+                            .setHour(saved / 60)
+                            .setMinute(saved % 60)
+                            .setTitleText(pref.title)
+                            .build()
+                        picker.addOnPositiveButtonClickListener {
+                            val totalMinutes = picker.hour * 60 + picker.minute
+                            requireContext().prefs().edit { putInt(key, totalMinutes) }
+                            pref.summary = PassiveFeatures.formatMinutesOfDay(
+                                totalMinutes,
+                                android.text.format.DateFormat.is24HourFormat(requireContext())
+                            )
+                        }
+                        picker.show(childFragmentManager, key)
+                        true
+                    }
+                }
+            }
+            bindQuietHourPref(C.LIVE_NOTIFICATIONS_QUIET_START, 23 * 60)
+            bindQuietHourPref(C.LIVE_NOTIFICATIONS_QUIET_END, 7 * 60)
             findPreference<Preference>("theme_settings")?.setOnPreferenceClickListener {
                 requireActivity().findViewById<AppBarLayout>(R.id.appBar)?.setExpanded(true)
                 findNavController().navigate(SettingsNavGraphDirections.actionGlobalThemeSettingsFragment())
@@ -643,6 +674,10 @@ class SettingsActivity : AppCompatActivity() {
             findPreference<SwitchPreferenceCompat>(C.UI_THEME_APPBAR_LIFT)?.onPreferenceChangeListener = changeListener
             findPreference<SwitchPreferenceCompat>(C.UI_THEME_BOTTOM_NAV_COLOR)?.onPreferenceChangeListener = changeListener
             findPreference<SwitchPreferenceCompat>(C.UI_THEME_MATERIAL3)?.onPreferenceChangeListener = changeListener
+            findPreference<SwitchPreferenceCompat>(C.PLAYER_OLED_BARS)?.onPreferenceChangeListener = Preference.OnPreferenceChangeListener { _, _ ->
+                (requireActivity() as? SettingsActivity)?.setResult()
+                true
+            }
         }
 
         override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -690,6 +725,8 @@ class SettingsActivity : AppCompatActivity() {
             findPreference<SwitchPreferenceCompat>(C.UI_TAGS)?.onPreferenceChangeListener = changeListener
             findPreference<SwitchPreferenceCompat>(C.UI_BROADCASTERS_COUNT)?.onPreferenceChangeListener = changeListener
             findPreference<SwitchPreferenceCompat>(C.UI_BOOKMARK_TIME_LEFT)?.onPreferenceChangeListener = changeListener
+            findPreference<ListPreference>(C.UI_WATCHED_VODS)?.onPreferenceChangeListener = changeListener
+            findPreference<ListPreference>(C.UI_BOOKMARK_WATCHED_ACTION)?.onPreferenceChangeListener = changeListener
             findPreference<SwitchPreferenceCompat>(C.UI_SCROLL_TOP)?.onPreferenceChangeListener = changeListener
             findPreference<ListPreference>(C.PORTRAIT_COLUMN_COUNT)?.onPreferenceChangeListener = changeListener
             findPreference<ListPreference>(C.LANDSCAPE_COLUMN_COUNT)?.onPreferenceChangeListener = changeListener

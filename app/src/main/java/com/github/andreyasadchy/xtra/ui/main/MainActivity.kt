@@ -95,6 +95,7 @@ import com.github.andreyasadchy.xtra.util.BrowseChrome
 import com.github.andreyasadchy.xtra.util.BrowseInsets
 import com.github.andreyasadchy.xtra.util.C
 import com.github.andreyasadchy.xtra.util.CastManager
+import com.github.andreyasadchy.xtra.util.PassiveFeatures
 import com.github.andreyasadchy.xtra.util.ReleaseUpdate
 import com.github.andreyasadchy.xtra.util.TwitchApiHelper
 import com.github.andreyasadchy.xtra.util.applyTheme
@@ -110,6 +111,7 @@ import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.snackbar.Snackbar
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import org.chromium.net.CronetProvider
@@ -159,6 +161,18 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         prefs = prefs()
         migrateSettings()
+        val maxDownloadDays = prefs.getString(C.DOWNLOAD_AUTO_DELETE_DAYS, "0")?.toIntOrNull() ?: 0
+        if (maxDownloadDays > 0) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                val repo = (application as XtraApp).xtraModule.offlineVideosRepository
+                val now = System.currentTimeMillis()
+                repo.getDownloadedList().forEach { video ->
+                    if (PassiveFeatures.isDownloadExpired(video.downloadDate, maxDownloadDays, now)) {
+                        PassiveFeatures.deleteOfflineVideo(applicationContext, repo, video, keepFiles = false)
+                    }
+                }
+            }
+        }
         if (tokenPrefs().getLong(C.UPDATE_LAST_CHECKED, 0) <= 0L) {
             tokenPrefs().edit {
                 putLong(C.UPDATE_LAST_CHECKED, System.currentTimeMillis())

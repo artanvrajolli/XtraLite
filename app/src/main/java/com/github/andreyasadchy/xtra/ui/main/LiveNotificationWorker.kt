@@ -14,6 +14,7 @@ import com.github.andreyasadchy.xtra.R
 import com.github.andreyasadchy.xtra.XtraApp
 import com.github.andreyasadchy.xtra.XtraModule
 import com.github.andreyasadchy.xtra.util.C
+import com.github.andreyasadchy.xtra.util.PassiveFeatures
 import com.github.andreyasadchy.xtra.util.TwitchApiHelper
 import com.github.andreyasadchy.xtra.util.prefs
 
@@ -27,6 +28,9 @@ class LiveNotificationWorker(
     private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
     override suspend fun doWork(): Result {
+        if (PassiveFeatures.isCurrentlyInQuietHours(context)) {
+            return Result.success()
+        }
         xtraModule = (context as XtraApp).xtraModule
         val streams = xtraModule.notificationsRepository.getNewStreams(
             networkLibrary = context.prefs().getString(C.NETWORK_LIBRARY, C.OKHTTP),

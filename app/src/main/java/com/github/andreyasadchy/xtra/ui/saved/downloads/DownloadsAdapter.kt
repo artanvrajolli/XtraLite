@@ -32,6 +32,7 @@ import com.github.andreyasadchy.xtra.ui.game.GameMediaFragmentDirections
 import com.github.andreyasadchy.xtra.ui.game.GamePagerFragmentDirections
 import com.github.andreyasadchy.xtra.ui.main.MainActivity
 import com.github.andreyasadchy.xtra.util.C
+import com.github.andreyasadchy.xtra.util.PassiveFeatures
 import com.github.andreyasadchy.xtra.util.TwitchApiHelper
 import com.github.andreyasadchy.xtra.util.prefs
 
@@ -297,17 +298,23 @@ class DownloadsAdapter(
                             sourceStart.visibility = View.GONE
                             sourceEnd.visibility = View.GONE
                         }
-                        if (context.prefs().getBoolean(C.PLAYER_USE_VIDEO_POSITIONS, true) && position != null && videoDuration > 0L) {
-                            progressBar.progress = ((position.toFloat() / videoDuration) * 100).toInt()
+                        val usePositions = context.prefs().getBoolean(C.PLAYER_USE_VIDEO_POSITIONS, true)
+                        val watched = usePositions && position != null && videoDuration > 0L && position >= (videoDuration * PassiveFeatures.WATCHED_THRESHOLD_RATIO).toLong()
+                        if (usePositions && position != null && videoDuration > 0L) {
+                            progressBar.progress = ((position.toFloat() / videoDuration) * 100).toInt().coerceIn(0, 100)
                             progressBar.visibility = View.VISIBLE
                         } else {
                             progressBar.visibility = View.GONE
                         }
+                        watchedBadge.visibility = if (watched) View.VISIBLE else View.GONE
+                        topLayout.alpha = if (watched && context.prefs().getString(C.UI_WATCHED_VODS, "dim") == "dim") 0.55f else 1f
                     } else {
                         duration.visibility = View.GONE
                         sourceStart.visibility = View.GONE
                         sourceEnd.visibility = View.GONE
                         progressBar.visibility = View.GONE
+                        watchedBadge.visibility = View.GONE
+                        topLayout.alpha = 1f
                     }
                     val progress = if (item.live) {
                         activeStreamDownloads?.find { it.id == item.id }

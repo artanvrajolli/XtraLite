@@ -341,4 +341,128 @@
         <item>followed</item>
         <item>disabled</item>
     </string-array>
+
+    <string-array name="sleepTimerFadeEntries">
+        <item>@string/off</item>
+        <item>10 s</item>
+        <item>15 s</item>
+        <item>20 s</item>
+        <item>30 s</item>
+    </string-array>
+
+    <string-array name="sleepTimerFadeValues">
+        <item>0</item>
+        <item>10</item>
+        <item>15</item>
+        <item>20</item>
+        <item>30</item>
+    </string-array>
+
+    <string-array name="resumeRewindEntries">
+        <item>@string/off</item>
+        <item>3 s</item>
+        <item>5 s</item>
+        <item>10 s</item>
+    </string-array>
+
+    <string-array name="resumeRewindValues">
+        <item>0</item>
+        <item>3</item>
+        <item>5</item>
+        <item>10</item>
+    </string-array>
+
+    <string-array name="adAudioModeEntries">
+        <item>@string/ad_audio_off</item>
+        <item>@string/ad_audio_dim</item>
+        <item>@string/ad_audio_mute</item>
+    </string-array>
+
+    <string-array name="adAudioModeValues">
+        <item>off</item>
+        <item>dim</item>
+        <item>mute</item>
+    </string-array>
+
+    <string-array name="lowBatteryPauseEntries">
+        <item>@string/off</item>
+        <item>5%</item>
+        <item>10%</item>
+        <item>15%</item>
+        <item>20%</item>
+    </string-array>
+
+    <string-array name="lowBatteryPauseValues">
+        <item>0</item>
+        <item>5</item>
+        <item>10</item>
+        <item>15</item>
+        <item>20</item>
+    </string-array>
+
+    <string-array name="fullscreenClockEntries">
+        <item>@string/off</item>
+        <item>@string/fullscreen_clock_battery</item>
+        <item>@string/fullscreen_clock_always</item>
+    </string-array>
+
+    <string-array name="fullscreenClockValues">
+        <item>off</item>
+        <item>battery</item>
+        <item>always</item>
+    </string-array>
+
+    <string-array name="vodTimeModeEntries">
+        <item>@string/vod_time_off</item>
+        <item>@string/vod_time_remaining</item>
+        <item>@string/vod_time_finish</item>
+        <item>@string/vod_time_both</item>
+    </string-array>
+
+    <string-array name="vodTimeModeValues">
+        <item>off</item>
+        <item>remaining</item>
+        <item>finish</item>
+        <item>both</item>
+    </string-array>
+
+    <string-array name="downloadAutoDeleteDaysEntries">
+        <item>@string/download_auto_delete_never</item>
+        <item>3 days</item>
+        <item>7 days</item>
+        <item>14 days</item>
+        <item>30 days</item>
+    </string-array>
+
+    <string-array name="downloadAutoDeleteDaysValues">
+        <item>0</item>
+        <item>3</item>
+        <item>7</item>
+        <item>14</item>
+        <item>30</item>
+    </string-array>
+
+    <string-array name="watchedVodsEntries">
+        <item>@string/watched_vods_normal</item>
+        <item>@string/watched_vods_dim</item>
+        <item>@string/watched_vods_hide</item>
+    </string-array>
+
+    <string-array name="watchedVodsValues">
+        <item>normal</item>
+        <item>dim</item>
+        <item>hide</item>
+    </string-array>
+
+    <string-array name="bookmarkWatchedActionEntries">
+        <item>@string/bookmark_watched_off</item>
+        <item>@string/bookmark_watched_dim</item>
+        <item>@string/bookmark_watched_remove</item>
+    </string-array>
+
+    <string-array name="bookmarkWatchedActionValues">
+        <item>off</item>
+        <item>dim</item>
+        <item>remove</item>
+    </string-array>
 </resources>

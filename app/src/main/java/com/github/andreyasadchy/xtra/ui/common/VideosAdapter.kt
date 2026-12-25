@@ -28,6 +28,7 @@ import com.github.andreyasadchy.xtra.ui.game.GameMediaFragmentDirections
 import com.github.andreyasadchy.xtra.ui.game.GamePagerFragmentDirections
 import com.github.andreyasadchy.xtra.ui.main.MainActivity
 import com.github.andreyasadchy.xtra.util.C
+import com.github.andreyasadchy.xtra.util.PassiveFeatures
 import com.github.andreyasadchy.xtra.util.TwitchApiHelper
 import com.github.andreyasadchy.xtra.util.prefs
 import kotlin.time.Instant
@@ -151,12 +152,15 @@ class VideosAdapter(
                     } else {
                         type.visibility = View.GONE
                     }
+                    val watched = PassiveFeatures.isVideoWatched(position, item.durationSeconds)
                     if (position != null && item.durationSeconds != null && item.durationSeconds > 0L) {
-                        progressBar.progress = (position / (item.durationSeconds * 10)).toInt()
+                        progressBar.progress = ((position * 100L) / (item.durationSeconds * 1000L)).toInt().coerceIn(0, 100)
                         progressBar.visibility = View.VISIBLE
                     } else {
                         progressBar.visibility = View.GONE
                     }
+                    watchedBadge.visibility = if (watched) View.VISIBLE else View.GONE
+                    topLayout.alpha = if (watched && context.prefs().getString(C.UI_WATCHED_VODS, "dim") == "dim") 0.55f else 1f
                     if (showChannel) {
                         val channelListener: (View) -> Unit = {
                             fragment.findNavController().navigate(

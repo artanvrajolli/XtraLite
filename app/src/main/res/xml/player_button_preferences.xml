@@ -37,6 +37,16 @@
         app:iconSpaceReserved="false"
         app:singleLineTitle="false" />
 
+    <ListPreference
+        android:defaultValue="15"
+        android:entries="@array/sleepTimerFadeEntries"
+        android:entryValues="@array/sleepTimerFadeValues"
+        android:key="sleep_timer_fade_out"
+        android:summary="%s"
+        android:title="@string/sleep_timer_fade_out"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
     <SwitchPreferenceCompat
         android:defaultValue="false"
         android:key="sleep_timer_use_time_picker"

@@ -257,6 +257,24 @@ class ExoPlayerFragment : PlayerFragment() {
                     requireView().keepScreenOn = playbackService?.player?.isPlaying == true
                 }
             }
+
+            override fun onQualityChanged() {
+                if (view != null) {
+                    setQualityText()
+                }
+            }
+
+            override fun onStreamStatusChanged(status: BasePlaybackService.StreamStatus) {
+                if (view != null) {
+                    updateStatusPill(status = status)
+                }
+            }
+
+            override fun onAdAudioStateChanged(mode: String?) {
+                if (view != null) {
+                    updateStatusPill(adAudioMode = mode)
+                }
+            }
         }
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -310,6 +328,10 @@ class ExoPlayerFragment : PlayerFragment() {
                     playbackService?.player?.let { player ->
                         setPipActions(player.playbackState != Player.STATE_ENDED && player.playbackState != Player.STATE_IDLE && player.playWhenReady)
                     }
+                    updateStatusPill(
+                        status = playbackService?.streamStatus ?: BasePlaybackService.StreamStatus.NORMAL,
+                        adAudioMode = playbackService?.adAudioModeActive
+                    )
                 }
             }
 
@@ -378,13 +400,24 @@ class ExoPlayerFragment : PlayerFragment() {
         playbackService?.changeVolume(volume)
     }
 
+    override fun setSleepTimerFadeScale(scale: Float) {
+        playbackService?.setSleepTimerFadeScale(scale)
+    }
+
+    override fun getSessionDataUsageBytes(): Long {
+        return playbackService?.getSessionDataUsageBytes() ?: 0L
+    }
+
     override fun updateProgress() {
         with(binding.playerControls) {
             if (root.isVisible && !progressBar.isPressed) {
                 val currentPosition = playbackService?.player?.currentPosition ?: 0
+                val totalDuration = playbackService?.player?.duration?.takeIf { it != androidx.media3.common.C.TIME_UNSET }
+                    ?: (playbackService?.durationSeconds?.times(1000L) ?: 0L)
                 position.text = DateUtils.formatElapsedTime(currentPosition / 1000)
                 progressBar.setPosition(currentPosition)
                 progressBar.setBufferedPosition(playbackService?.player?.bufferedPosition ?: 0)
+                updateVodTimeAndDataUsage(currentPosition, totalDuration)
                 root.removeCallbacks(updateProgressAction)
                 playbackService?.player?.let { player ->
                     if (player.isPlaying) {

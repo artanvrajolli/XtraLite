@@ -25,6 +25,29 @@
         app:iconSpaceReserved="false"
         app:singleLineTitle="false" />
 
+    <SwitchPreferenceCompat
+        android:defaultValue="false"
+        android:dependency="live_notifications_enabled"
+        android:key="live_notifications_quiet_hours"
+        android:summary="@string/live_notifications_quiet_hours_summary"
+        android:title="@string/live_notifications_quiet_hours"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <Preference
+        android:dependency="live_notifications_quiet_hours"
+        android:key="live_notifications_quiet_start"
+        android:title="@string/live_notifications_quiet_start"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <Preference
+        android:dependency="live_notifications_quiet_hours"
+        android:key="live_notifications_quiet_end"
+        android:title="@string/live_notifications_quiet_end"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
     <Preference
         android:key="theme_settings"
         android:title="@string/theme"

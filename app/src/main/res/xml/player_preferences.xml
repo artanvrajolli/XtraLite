@@ -26,6 +26,105 @@
         app:iconSpaceReserved="false"
         app:singleLineTitle="false" />
 
+    <ListPreference
+        android:defaultValue="battery"
+        android:entries="@array/fullscreenClockEntries"
+        android:entryValues="@array/fullscreenClockValues"
+        android:key="player_fullscreen_clock"
+        android:summary="%s"
+        android:title="@string/player_fullscreen_clock"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <ListPreference
+        android:defaultValue="both"
+        android:entries="@array/vodTimeModeEntries"
+        android:entryValues="@array/vodTimeModeValues"
+        android:key="player_vod_time_mode"
+        android:summary="%s"
+        android:title="@string/player_vod_time_mode"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:key="player_auto_fullscreen"
+        android:summary="@string/player_auto_fullscreen_summary"
+        android:title="@string/player_auto_fullscreen"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:key="player_remember_channel_speed"
+        android:summary="@string/player_remember_channel_speed_summary"
+        android:title="@string/player_remember_channel_speed"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <ListPreference
+        android:defaultValue="3"
+        android:entries="@array/resumeRewindEntries"
+        android:entryValues="@array/resumeRewindValues"
+        android:key="player_resume_rewind"
+        android:summary="%s"
+        android:title="@string/player_resume_rewind"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:key="player_auto_switch_quality_network"
+        android:summary="@string/player_auto_switch_quality_network_summary"
+        android:title="@string/player_auto_switch_quality_network"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <ListPreference
+        android:defaultValue="15"
+        android:entries="@array/lowBatteryPauseEntries"
+        android:entryValues="@array/lowBatteryPauseValues"
+        android:key="player_low_battery_pause"
+        android:summary="%s"
+        android:title="@string/player_low_battery_pause"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:key="player_stream_status_pill"
+        android:summary="@string/player_stream_status_pill_summary"
+        android:title="@string/player_stream_status_pill"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:key="player_show_data_usage"
+        android:summary="@string/player_show_data_usage_summary"
+        android:title="@string/player_show_data_usage"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="false"
+        android:key="player_night_dim"
+        android:summary="@string/player_night_dim_summary"
+        android:title="@string/player_night_dim"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SeekBarPreference
+        android:defaultValue="45"
+        android:dependency="player_night_dim"
+        android:key="player_night_dim_level"
+        android:max="80"
+        android:title="@string/player_night_dim_level"
+        app:iconSpaceReserved="false"
+        app:min="10"
+        app:showSeekBarValue="true"
+        app:singleLineTitle="false" />
+
     <SwitchPreferenceCompat
         android:defaultValue="true"
         android:key="player_disable_background_video"

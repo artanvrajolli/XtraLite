@@ -5,8 +5,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -16,9 +19,12 @@ import android.media.audiofx.DynamicsProcessing
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.http.HttpEngine
 import android.net.http.ProxyOptions
+import android.os.BatteryManager
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
@@ -26,6 +32,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Base64
 import android.view.KeyEvent
 import android.widget.Toast
@@ -46,9 +53,12 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSourceException
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsManifest
@@ -77,15 +87,21 @@ import com.github.andreyasadchy.xtra.util.C
 import com.github.andreyasadchy.xtra.util.MediaButtonReceiver
 import com.github.andreyasadchy.xtra.util.NetworkUtils
 import com.github.andreyasadchy.xtra.util.NetworkUtils.executeAsync
+import com.github.andreyasadchy.xtra.util.PassiveFeatures
 import com.github.andreyasadchy.xtra.util.TwitchApiHelper
 import com.github.andreyasadchy.xtra.util.prefs
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 import okhttp3.Credentials
 import okhttp3.Request
 import org.chromium.net.CronetEngine
@@ -120,6 +136,8 @@ class ExoPlayerService : BasePlaybackService() {
     private var dynamicsProcessing: DynamicsProcessing? = null
     private var sleepTimer: Timer? = null
     private var sleepTimerEndTime = 0L
+    private var sleepTimerFadeJob: Job? = null
+    private var sleepTimerFadeMultiplier = 1f
     private var lastSavedPosition: Long? = null
     private var savePositionTimer: Timer? = null
     private var stopServiceTimer: Timer? = null
@@ -138,6 +156,32 @@ class ExoPlayerService : BasePlaybackService() {
     private var videoSwapActive = false
     private var stopVideoSwap = false
     private var hidden = false
+    private var adAudioActive = false
+    var adAudioModeActive: String? = null
+        private set
+
+    var streamStatus = StreamStatus.NORMAL
+        private set
+    private var bufferingPillJob: Job? = null
+    private var offlineReconnectJob: Job? = null
+    private var pausedAtElapsedMs = 0L
+    private var lastIsCellular: Boolean? = null
+    private var networkSwitchCallback: ConnectivityManager.NetworkCallback? = null
+    private var batteryReceiver: BroadcastReceiver? = null
+    private var lowBatteryPausedTriggered = false
+    private var pendingDeleteOfflineVideoId: Int? = null
+    private var completionHandled = false
+    private val sessionBytesTransferred = AtomicLong(0L)
+    private val dataUsageTransferListener = object : TransferListener {
+        override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+        override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+        override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+            if (isNetwork && bytesTransferred > 0) {
+                sessionBytesTransferred.addAndGet(bytesTransferred.toLong())
+            }
+        }
+        override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+    }
 
     private var backupQualities: List<String>? = null
     private var updateQualities = false
@@ -152,6 +196,9 @@ class ExoPlayerService : BasePlaybackService() {
         fun toast(text: CharSequence, duration: Int)
         fun updateVideoInfo()
         fun setPlayerSurface(secondaryPlayer: Boolean)
+        fun onQualityChanged() {}
+        fun onStreamStatusChanged(status: StreamStatus) {}
+        fun onAdAudioStateChanged(mode: String?) {}
     }
 
     var serviceListener: Listener? = null
@@ -250,7 +297,9 @@ class ExoPlayerService : BasePlaybackService() {
                         val useProxy = useStreamProxy && !stopProxy && streamProxyList?.getOrNull(currentStreamProxy)?.proxyMediaPlaylist == true
                         val useVideoSwap = useVideoSwap && !stopVideoSwap
                         val hideAds = prefs().getBoolean(C.PLAYER_HIDE_ADS, false)
-                        if (useProxy || useVideoSwap || hideAds) {
+                        val adAudioMode = prefs().getString(C.PLAYER_AD_AUDIO_MODE, "mute") ?: "mute"
+                        val handleAdAudio = adAudioMode != "off"
+                        if (useProxy || useVideoSwap || hideAds || handleAdAudio) {
                             val playlist = (player?.currentManifest as? HlsManifest)?.mediaPlaylist
                             val ads = checkPlaylist(playlist)
                             val oldValue = playingAds
@@ -268,7 +317,7 @@ class ExoPlayerService : BasePlaybackService() {
                                                             setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, true)
                                                         }.build()
                                                     }
-                                                    player.volume = 0f
+                                                    applyEffectiveVolume()
                                                 }
                                                 secondaryPlayerTimerJob?.cancel()
                                                 secondaryPlayerTimerJob = lifecycleScope.launch {
@@ -291,7 +340,7 @@ class ExoPlayerService : BasePlaybackService() {
                                                             setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, true)
                                                         }.build()
                                                     }
-                                                    player.volume = 0f
+                                                    applyEffectiveVolume()
                                                 }
                                                 secondaryPlayerTimerJob?.cancel()
                                                 secondaryPlayerTimerJob = lifecycleScope.launch {
@@ -304,7 +353,7 @@ class ExoPlayerService : BasePlaybackService() {
                                                 startSecondaryPlayer(false)
                                             }
                                         }
-                                        else -> {
+                                        hideAds -> {
                                             if (!hidden) {
                                                 hidden = true
                                                 serviceListener?.toast(R.string.waiting_ads, Toast.LENGTH_LONG)
@@ -314,8 +363,16 @@ class ExoPlayerService : BasePlaybackService() {
                                                             setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, true)
                                                         }.build()
                                                     }
-                                                    player.volume = 0f
+                                                    applyEffectiveVolume()
                                                 }
+                                            }
+                                        }
+                                        handleAdAudio -> {
+                                            if (!adAudioActive) {
+                                                adAudioActive = true
+                                                adAudioModeActive = adAudioMode
+                                                applyEffectiveVolume()
+                                                serviceListener?.onAdAudioStateChanged(adAudioMode)
                                             }
                                         }
                                     }
@@ -331,7 +388,7 @@ class ExoPlayerService : BasePlaybackService() {
                                                         (segment.relativeStartTimeUs / 1000) - player.currentPosition
                                                     }
                                                 } ?: 0
-                                                delay(delay.milliseconds)
+                                                delay(delay.coerceAtLeast(0L).milliseconds)
                                                 if (proxyMediaPlaylist) {
                                                     serviceListener?.toast(R.string.stopping_proxy, Toast.LENGTH_SHORT)
                                                     stopSecondaryPlayer()
@@ -348,7 +405,7 @@ class ExoPlayerService : BasePlaybackService() {
                                                         (segment.relativeStartTimeUs / 1000) - player.currentPosition
                                                     }
                                                 } ?: 0
-                                                delay(delay.milliseconds)
+                                                delay(delay.coerceAtLeast(0L).milliseconds)
                                                 if (videoSwapActive) {
                                                     serviceListener?.toast(R.string.stopping_video_swap, Toast.LENGTH_SHORT)
                                                     stopSecondaryPlayer()
@@ -365,7 +422,7 @@ class ExoPlayerService : BasePlaybackService() {
                                                         (segment.relativeStartTimeUs / 1000) - player.currentPosition
                                                     }
                                                 } ?: 0
-                                                delay(delay.milliseconds)
+                                                delay(delay.coerceAtLeast(0L).milliseconds)
                                                 if (hidden) {
                                                     hidden = false
                                                     player?.let { player ->
@@ -374,8 +431,27 @@ class ExoPlayerService : BasePlaybackService() {
                                                                 setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, false)
                                                             }.build()
                                                         }
-                                                        player.volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
+                                                        applyEffectiveVolume()
                                                     }
+                                                }
+                                                adDelayJob = null
+                                            }
+                                        }
+                                    }
+                                    adAudioActive -> {
+                                        if (adDelayJob == null) {
+                                            adDelayJob = lifecycleScope.launch {
+                                                val delay = player?.let { player ->
+                                                    playlist?.segments?.lastOrNull()?.let { segment ->
+                                                        (segment.relativeStartTimeUs / 1000) - player.currentPosition
+                                                    }
+                                                } ?: 0
+                                                delay(delay.coerceAtLeast(0L).milliseconds)
+                                                if (adAudioActive) {
+                                                    adAudioActive = false
+                                                    adAudioModeActive = null
+                                                    applyEffectiveVolume()
+                                                    serviceListener?.onAdAudioStateChanged(null)
                                                 }
                                                 adDelayJob = null
                                             }
@@ -408,7 +484,12 @@ class ExoPlayerService : BasePlaybackService() {
                             if (isNetworkAvailable) {
                                 when {
                                     responseCode == 404 -> {
-                                        serviceListener?.toast(R.string.stream_ended, Toast.LENGTH_LONG)
+                                        if (prefs().getBoolean(C.PLAYER_STREAM_STATUS_PILL, true)) {
+                                            updateStreamStatus(StreamStatus.OFFLINE)
+                                            startOfflineReconnectLoop()
+                                        } else {
+                                            serviceListener?.toast(R.string.stream_ended, Toast.LENGTH_LONG)
+                                        }
                                     }
                                     useCustomProxy && (responseCode >= 400 || timeout) -> {
                                         val host = customProxyList?.getOrNull(currentCustomProxy)?.url?.let {
@@ -418,6 +499,7 @@ class ExoPlayerService : BasePlaybackService() {
                                         if (host != null) {
                                             serviceListener?.toast(getString(R.string.proxy_error, host), Toast.LENGTH_LONG)
                                         }
+                                        updateStreamStatus(StreamStatus.RECONNECTING)
                                         lifecycleScope.launch {
                                             delay(1500.milliseconds)
                                             restartPlayer()
@@ -429,13 +511,18 @@ class ExoPlayerService : BasePlaybackService() {
                                         if (host != null) {
                                             serviceListener?.toast(getString(R.string.proxy_error, host), Toast.LENGTH_LONG)
                                         }
+                                        updateStreamStatus(StreamStatus.RECONNECTING)
                                         lifecycleScope.launch {
                                             delay(1500.milliseconds)
                                             restartPlayer()
                                         }
                                     }
                                     else -> {
-                                        serviceListener?.toast(R.string.player_error, Toast.LENGTH_SHORT)
+                                        if (prefs().getBoolean(C.PLAYER_STREAM_STATUS_PILL, true)) {
+                                            updateStreamStatus(StreamStatus.RECONNECTING)
+                                        } else {
+                                            serviceListener?.toast(R.string.player_error, Toast.LENGTH_SHORT)
+                                        }
                                         lifecycleScope.launch {
                                             delay(1500.milliseconds)
                                             restartPlayer()
@@ -520,15 +607,15 @@ class ExoPlayerService : BasePlaybackService() {
                                                                         OkHttpDataSource.Factory(xtraModule.okHttpClient.value, null, null, null, null) { false }
                                                                     }
                                                                 }
-                                                            )
+                                                            ).setTransferListener(dataUsageTransferListener)
                                                         ).apply {
                                                             setPlaylistParserFactory(CustomHlsPlaylistParserFactory())
                                                         }.createMediaSource(
                                                             MediaItem.fromUri(url)
                                                         )
                                                     )
-                                                    player.volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
-                                                    player.setPlaybackSpeed(prefs().getFloat(C.PLAYER_SPEED, 1f))
+                                                    applyEffectiveVolume()
+                                                    player.setPlaybackSpeed(resolvePlaybackSpeed())
                                                     player.skipSilenceEnabled = prefs().getBoolean(C.PLAYER_SKIP_SILENCE, false)
                                                     player.prepare()
                                                     player.playWhenReady = true
@@ -554,6 +641,26 @@ class ExoPlayerService : BasePlaybackService() {
                 }
 
                 override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    if (type == VIDEO || type == OFFLINE_VIDEO) {
+                        if (!playWhenReady) {
+                            if (pausedAtElapsedMs == 0L) {
+                                pausedAtElapsedMs = SystemClock.elapsedRealtime()
+                            }
+                        } else if (pausedAtElapsedMs > 0L) {
+                            val pausedDuration = SystemClock.elapsedRealtime() - pausedAtElapsedMs
+                            pausedAtElapsedMs = 0L
+                            if (pausedDuration >= PassiveFeatures.RESUME_REWIND_MIN_PAUSE_MS) {
+                                val rewindSeconds = prefs().getString(C.PLAYER_RESUME_REWIND, "3")?.toIntOrNull() ?: 3
+                                if (rewindSeconds > 0) {
+                                    player?.let { p ->
+                                        if (p.currentPosition > 0L) {
+                                            p.seekTo(PassiveFeatures.applyResumeRewind(p.currentPosition, rewindSeconds))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     updatePlaybackState()
                     updateNotification()
                 }
@@ -563,6 +670,38 @@ class ExoPlayerService : BasePlaybackService() {
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (type == STREAM) {
+                        when (playbackState) {
+                            Player.STATE_BUFFERING -> {
+                                if (player?.playWhenReady == true && streamStatus == StreamStatus.NORMAL && prefs().getBoolean(C.PLAYER_STREAM_STATUS_PILL, true)) {
+                                    bufferingPillJob?.cancel()
+                                    bufferingPillJob = lifecycleScope.launch {
+                                        delay(2000.milliseconds)
+                                        if (player?.playbackState == Player.STATE_BUFFERING && player?.playWhenReady == true && streamStatus == StreamStatus.NORMAL) {
+                                            updateStreamStatus(StreamStatus.BUFFERING)
+                                        }
+                                    }
+                                }
+                            }
+                            Player.STATE_READY -> {
+                                bufferingPillJob?.cancel()
+                                bufferingPillJob = null
+                                offlineReconnectJob?.cancel()
+                                offlineReconnectJob = null
+                                if (streamStatus != StreamStatus.NORMAL) {
+                                    updateStreamStatus(StreamStatus.NORMAL)
+                                }
+                            }
+                            else -> {
+                                bufferingPillJob?.cancel()
+                                bufferingPillJob = null
+                            }
+                        }
+                    } else if (playbackState == Player.STATE_ENDED) {
+                        val pos = player?.currentPosition ?: 0L
+                        val dur = player?.duration?.takeIf { it != androidx.media3.common.C.TIME_UNSET } ?: (durationSeconds?.times(1000L) ?: 0L)
+                        checkCompletionCleanup(pos, dur, ended = true)
+                    }
                     updatePlaybackState()
                     updateNotification()
                 }
@@ -644,6 +783,9 @@ class ExoPlayerService : BasePlaybackService() {
 
                 override fun onSetPlaybackSpeed(speed: Float) {
                     player?.setPlaybackSpeed(speed)
+                    if (type != STREAM) {
+                        PassiveFeatures.saveChannelSpeed(this@ExoPlayerService, currentChannelSpeedKey(), speed)
+                    }
                 }
 
                 override fun onCustomAction(action: String, extras: Bundle?) {
@@ -732,6 +874,7 @@ class ExoPlayerService : BasePlaybackService() {
                     }
                 )
             }
+            registerPassiveMonitors()
             start(restorePauseState)
         }
     }
@@ -834,15 +977,15 @@ class ExoPlayerService : BasePlaybackService() {
                                                         OkHttpDataSource.Factory(xtraModule.okHttpClient.value, null, null, null, null) { false }
                                                     }
                                                 }
-                                            )
+                                            ).setTransferListener(dataUsageTransferListener)
                                         ).apply {
                                             setPlaylistParserFactory(CustomHlsPlaylistParserFactory())
                                         }.createMediaSource(
                                             MediaItem.fromUri(url)
                                         )
                                     )
-                                    player.volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
-                                    player.setPlaybackSpeed(prefs().getFloat(C.PLAYER_SPEED, 1f))
+                                    applyEffectiveVolume()
+                                    player.setPlaybackSpeed(resolvePlaybackSpeed())
                                     player.skipSilenceEnabled = prefs().getBoolean(C.PLAYER_SKIP_SILENCE, false)
                                     player.prepare()
                                     player.playWhenReady = !restorePauseState || !paused
@@ -861,11 +1004,17 @@ class ExoPlayerService : BasePlaybackService() {
                     offlineVideoId?.let { id ->
                         val video = xtraModule.offlineVideosRepository.getById(id)
                         if (video != null) {
-                            val playbackPosition = if (prefs().getBoolean(C.PLAYER_USE_VIDEO_POSITIONS, true)) {
+                            val storedWatchPos = if (prefs().getBoolean(C.PLAYER_USE_VIDEO_POSITIONS, true)) {
                                 video.lastWatchPosition
                             } else {
                                 null
-                            } ?: savedPosition ?: 0
+                            }
+                            val rewindSeconds = prefs().getString(C.PLAYER_RESUME_REWIND, "3")?.toIntOrNull() ?: 3
+                            val playbackPosition = if (storedWatchPos != null && storedWatchPos > 0L) {
+                                PassiveFeatures.applyResumeRewind(storedWatchPos, rewindSeconds)
+                            } else {
+                                savedPosition ?: 0L
+                            }
                             chatUrl = video.chatUrl
                             started = true
                             serviceListener?.started()
@@ -886,8 +1035,8 @@ class ExoPlayerService : BasePlaybackService() {
                                         }.build()
                                     }
                                     player.setMediaItem(MediaItem.fromUri(url))
-                                    player.volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
-                                    player.setPlaybackSpeed(prefs().getFloat(C.PLAYER_SPEED, 1f))
+                                    applyEffectiveVolume()
+                                    player.setPlaybackSpeed(resolvePlaybackSpeed())
                                     player.skipSilenceEnabled = prefs().getBoolean(C.PLAYER_SKIP_SILENCE, false)
                                     player.prepare()
                                     player.playWhenReady = true
@@ -1165,7 +1314,7 @@ class ExoPlayerService : BasePlaybackService() {
                                         ) { false }
                                     }
                                 }
-                            )
+                            ).setTransferListener(dataUsageTransferListener)
                         ).apply {
                             setPlaylistParserFactory(CustomHlsPlaylistParserFactory())
                             setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(
@@ -1187,7 +1336,7 @@ class ExoPlayerService : BasePlaybackService() {
                             }.build()
                         )
                     )
-                    player.volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
+                    applyEffectiveVolume()
                     player.setPlaybackSpeed(1f)
                     player.skipSilenceEnabled = false
                     player.prepare()
@@ -1225,11 +1374,17 @@ class ExoPlayerService : BasePlaybackService() {
 
     private suspend fun loadVideo(restorePauseState: Boolean = false) {
         videoId?.let { videoId ->
-            val playbackPosition = if (prefs().getBoolean(C.PLAYER_USE_VIDEO_POSITIONS, true)) {
+            val storedWatchPos = if (prefs().getBoolean(C.PLAYER_USE_VIDEO_POSITIONS, true)) {
                 videoId.toLongOrNull()?.let { xtraModule.playerRepository.getVideoPosition(it)?.position }
             } else {
                 null
-            } ?: savedPosition ?: 0
+            }
+            val rewindSeconds = prefs().getString(C.PLAYER_RESUME_REWIND, "3")?.toIntOrNull() ?: 3
+            val playbackPosition = if (storedWatchPos != null && storedWatchPos > 0L) {
+                PassiveFeatures.applyResumeRewind(storedWatchPos, rewindSeconds)
+            } else {
+                savedPosition ?: 0L
+            }
             if (qualities.isNullOrEmpty()) {
                 val result = try {
                     xtraModule.playerRepository.loadVideoPlaylistUrl(
@@ -1273,15 +1428,15 @@ class ExoPlayerService : BasePlaybackService() {
                                         OkHttpDataSource.Factory(xtraModule.okHttpClient.value, null, null, null, null) { false }
                                     }
                                 }
-                            )
+                            ).setTransferListener(dataUsageTransferListener)
                         ).apply {
                             setPlaylistParserFactory(CustomHlsPlaylistParserFactory())
                         }.createMediaSource(
                             MediaItem.fromUri(url)
                         )
                     )
-                    player.volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
-                    player.setPlaybackSpeed(prefs().getFloat(C.PLAYER_SPEED, 1f))
+                    applyEffectiveVolume()
+                    player.setPlaybackSpeed(resolvePlaybackSpeed())
                     player.skipSilenceEnabled = prefs().getBoolean(C.PLAYER_SKIP_SILENCE, false)
                     player.prepare()
                     player.playWhenReady = !restorePauseState || !paused
@@ -1429,13 +1584,13 @@ class ExoPlayerService : BasePlaybackService() {
                                         OkHttpDataSource.Factory(xtraModule.okHttpClient.value, null, null, null, null) { false }
                                     }
                                 }
-                            )
+                            ).setTransferListener(dataUsageTransferListener)
                         ).createMediaSource(
                             MediaItem.fromUri(url)
                         )
                     )
-                    player.volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
-                    player.setPlaybackSpeed(prefs().getFloat(C.PLAYER_SPEED, 1f))
+                    applyEffectiveVolume()
+                    player.setPlaybackSpeed(resolvePlaybackSpeed())
                     player.skipSilenceEnabled = prefs().getBoolean(C.PLAYER_SKIP_SILENCE, false)
                     player.prepare()
                     player.playWhenReady = !restorePauseState || !paused
@@ -2016,7 +2171,7 @@ class ExoPlayerService : BasePlaybackService() {
                                     ) { this@ExoPlayerService.proxyMediaPlaylist }
                                 }
                             }
-                        )
+                        ).setTransferListener(dataUsageTransferListener)
                     ).apply {
                         setPlaylistParserFactory(CustomHlsPlaylistParserFactory())
                         setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(
@@ -2038,7 +2193,7 @@ class ExoPlayerService : BasePlaybackService() {
                         }.build()
                     )
                 )
-                player.volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
+                player.volume = (prefs().getInt(C.PLAYER_VOLUME, 100) / 100f) * sleepTimerFadeMultiplier
                 player.setPlaybackSpeed(1f)
                 player.skipSilenceEnabled = false
                 player.prepare()
@@ -2068,10 +2223,189 @@ class ExoPlayerService : BasePlaybackService() {
                     setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, false)
                 }.build()
             }
-            player.volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
         }
         secondaryPlayer?.release()
         secondaryPlayer = null
+        applyEffectiveVolume()
+    }
+
+    private fun applyEffectiveVolume() {
+        val base = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
+        val fade = sleepTimerFadeMultiplier
+        val secondary = secondaryPlayer
+        if (secondary != null) {
+            secondary.volume = base * fade
+            player?.volume = 0f
+        } else {
+            val adScale = when {
+                hidden || proxyMediaPlaylist || videoSwapActive -> 0f
+                adAudioActive && adAudioModeActive == "mute" -> 0f
+                adAudioActive && adAudioModeActive == "dim" -> 0.2f
+                else -> 1f
+            }
+            player?.volume = base * fade * adScale
+        }
+    }
+
+    fun setSleepTimerFadeScale(scale: Float) {
+        sleepTimerFadeMultiplier = scale.coerceIn(0f, 1f)
+        applyEffectiveVolume()
+    }
+
+    fun getSessionDataUsageBytes(): Long = sessionBytesTransferred.get()
+
+    private fun updateStreamStatus(status: StreamStatus) {
+        streamStatus = status
+        serviceListener?.onStreamStatusChanged(status)
+    }
+
+    private fun startOfflineReconnectLoop() {
+        if (offlineReconnectJob?.isActive == true) return
+        val login = channelLogin ?: return
+        offlineReconnectJob = lifecycleScope.launch {
+            val deadline = SystemClock.elapsedRealtime() + 30 * 60_000L
+            while (isActive && SystemClock.elapsedRealtime() < deadline) {
+                delay(15_000L)
+                val isLive = try {
+                    val networkLibrary = prefs().getString(C.NETWORK_LIBRARY, C.OKHTTP)
+                    val gqlHeaders = TwitchApiHelper.getGQLHeaders(this@ExoPlayerService)
+                    val resp = xtraModule.graphQLRepository.loadViewerCount(networkLibrary, gqlHeaders, login)
+                    resp.data?.user?.stream?.id != null
+                } catch (_: Exception) {
+                    false
+                }
+                if (isLive) {
+                    updateStreamStatus(StreamStatus.RECONNECTING)
+                    restartPlayer()
+                    break
+                }
+            }
+            offlineReconnectJob = null
+        }
+    }
+
+    private fun registerPassiveMonitors() {
+        lastIsCellular = isCurrentlyCellular()
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                handleNetworkTransportChange(networkCapabilities)
+            }
+
+            override fun onAvailable(network: Network) {
+                cm.getNetworkCapabilities(network)?.let { handleNetworkTransportChange(it) }
+            }
+        }
+        try {
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build(),
+                cb
+            )
+            networkSwitchCallback = cb
+        } catch (_: Exception) {
+        }
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent == null) return
+                val threshold = prefs().getString(C.PLAYER_LOW_BATTERY_PAUSE, "15")?.toIntOrNull() ?: 0
+                if (threshold <= 0) {
+                    lowBatteryPausedTriggered = false
+                    return
+                }
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                if (level < 0 || scale <= 0) return
+                val percent = (level * 100f / scale).roundToInt().coerceIn(0, 100)
+                val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
+                val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+                val charging = plugged != 0 || status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+                if (charging || percent > threshold) {
+                    lowBatteryPausedTriggered = false
+                } else if (!lowBatteryPausedTriggered && player?.isPlaying == true) {
+                    lowBatteryPausedTriggered = true
+                    pause()
+                    serviceListener?.toast(getString(R.string.paused_low_battery, percent), Toast.LENGTH_LONG)
+                }
+            }
+        }
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            batteryReceiver = receiver
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun handleNetworkTransportChange(capabilities: NetworkCapabilities) {
+        val isCellular = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        val previous = lastIsCellular
+        lastIsCellular = isCellular
+        if (previous == null || previous == isCellular) return
+        if (!prefs().getBoolean(C.PLAYER_AUTO_SWITCH_QUALITY_NETWORK, true)) return
+        Handler(Looper.getMainLooper()).post {
+            if (!loaded || qualities.isNullOrEmpty() || type == OFFLINE_VIDEO || restoreQuality) return@post
+            val target = resolveDefaultQuality(isCellular) ?: return@post
+            if (target.name != quality?.name || target.url != quality?.url) {
+                changeQuality(target)
+                serviceListener?.changePlayerMode()
+                serviceListener?.onQualityChanged()
+                val label = when (target.name) {
+                    VideoQuality.AUTO_QUALITY -> getString(R.string.auto)
+                    VideoQuality.SOURCE_QUALITY -> getString(R.string.source)
+                    VideoQuality.AUDIO_ONLY_QUALITY -> getString(R.string.audio_only)
+                    else -> target.name ?: ""
+                }
+                val resId = if (isCellular) R.string.switched_quality_mobile else R.string.switched_quality_wifi
+                serviceListener?.toast(getString(resId, label), Toast.LENGTH_SHORT)
+            }
+        }
+    }
+
+    private fun checkCompletionCleanup(positionMs: Long, durationMs: Long, ended: Boolean) {
+        val completed = ended || PassiveFeatures.isVideoCompleted(positionMs, durationMs)
+        if (!completed) return
+        when (type) {
+            VIDEO -> {
+                if (!completionHandled && prefs().getString(C.UI_BOOKMARK_WATCHED_ACTION, "dim") == "remove") {
+                    val id = videoId
+                    if (!id.isNullOrBlank()) {
+                        completionHandled = true
+                        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                            xtraModule.bookmarksRepository.getByVideoId(id)?.let { bookmark ->
+                                xtraModule.bookmarksRepository.delete(bookmark)
+                            }
+                        }
+                    }
+                }
+            }
+            OFFLINE_VIDEO -> {
+                if (prefs().getBoolean(C.DOWNLOAD_AUTO_DELETE_WATCHED, false)) {
+                    val id = offlineVideoId ?: return
+                    if (ended && !completionHandled) {
+                        completionHandled = true
+                        pendingDeleteOfflineVideoId = null
+                        player?.stop()
+                        player?.clearMediaItems()
+                        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                            xtraModule.offlineVideosRepository.getById(id)?.let { video ->
+                                PassiveFeatures.deleteOfflineVideo(applicationContext, xtraModule.offlineVideosRepository, video, keepFiles = false)
+                            }
+                        }
+                        serviceListener?.toast(R.string.download_auto_deleted, Toast.LENGTH_SHORT)
+                    } else if (!completionHandled) {
+                        pendingDeleteOfflineVideoId = id
+                    }
+                }
+            }
+        }
     }
 
     fun getCurrentVolume() = secondaryPlayer?.volume ?: player?.volume
@@ -2084,6 +2418,8 @@ class ExoPlayerService : BasePlaybackService() {
     }
 
     fun pause() {
+        offlineReconnectJob?.cancel()
+        offlineReconnectJob = null
         if (secondaryPlayer != null) {
             secondaryPlayer?.pause()
         }
@@ -2091,6 +2427,8 @@ class ExoPlayerService : BasePlaybackService() {
     }
 
     fun stop() {
+        offlineReconnectJob?.cancel()
+        offlineReconnectJob = null
         if (secondaryPlayer != null) {
             secondaryPlayer?.stop()
         }
@@ -2128,9 +2466,9 @@ class ExoPlayerService : BasePlaybackService() {
     fun changeVolume(volume: Float) {
         val secondaryPlayer = secondaryPlayer
         if (secondaryPlayer != null) {
-            secondaryPlayer.volume = volume
+            secondaryPlayer.volume = volume * sleepTimerFadeMultiplier
         } else {
-            player?.volume = volume
+            player?.volume = volume * sleepTimerFadeMultiplier
         }
     }
 
@@ -2149,6 +2487,13 @@ class ExoPlayerService : BasePlaybackService() {
 
     fun restartPlayer() {
         lifecycleScope.launch {
+            adDelayJob?.cancel()
+            adDelayJob = null
+            if (adAudioActive) {
+                adAudioActive = false
+                adAudioModeActive = null
+                serviceListener?.onAdAudioStateChanged(null)
+            }
             if (secondaryPlayer != null) {
                 stopSecondaryPlayer()
             }
@@ -2599,8 +2944,12 @@ class ExoPlayerService : BasePlaybackService() {
     fun setSleepTimer(duration: Long): Long {
         val endTime = sleepTimerEndTime
         sleepTimer?.cancel()
+        sleepTimerFadeJob?.cancel()
+        sleepTimerFadeJob = null
         sleepTimerEndTime = 0L
-        if (duration > 0L) {
+        if (duration <= 0L) {
+            setSleepTimerFadeScale(1f)
+        } else {
             sleepTimer = Timer().apply {
                 schedule(duration) {
                     Handler(Looper.getMainLooper()).post {
@@ -2612,6 +2961,23 @@ class ExoPlayerService : BasePlaybackService() {
                 }
             }
             sleepTimerEndTime = System.currentTimeMillis() + duration
+            val fadeSeconds = prefs().getString(C.SLEEP_TIMER_FADE_OUT, "15")?.toIntOrNull() ?: 15
+            if (fadeSeconds > 0) {
+                val fadeMs = fadeSeconds * 1000L
+                val end = sleepTimerEndTime
+                sleepTimerFadeJob = lifecycleScope.launch {
+                    val waitMs = (duration - fadeMs).coerceAtLeast(0L)
+                    if (waitMs > 0L) delay(waitMs)
+                    while (isActive) {
+                        val remaining = end - System.currentTimeMillis()
+                        setSleepTimerFadeScale(PassiveFeatures.sleepTimerFadeScale(remaining, fadeMs))
+                        if (remaining <= 0L) break
+                        delay(200L)
+                    }
+                }
+            } else {
+                setSleepTimerFadeScale(1f)
+            }
         }
         return endTime
     }
@@ -2694,6 +3060,8 @@ class ExoPlayerService : BasePlaybackService() {
                         }
                     }
                 }
+                val dur = player.duration.takeIf { it != androidx.media3.common.C.TIME_UNSET } ?: (durationSeconds?.times(1000L) ?: 0L)
+                checkCompletionCleanup(player.currentPosition, dur, ended = false)
                 runBlocking {
                     xtraModule.playerRepository.deletePlaybackStates()
                 }
@@ -2705,6 +3073,8 @@ class ExoPlayerService : BasePlaybackService() {
         player?.let { player ->
             if (!player.currentTracks.isEmpty) {
                 val currentPosition = player.currentPosition
+                val dur = player.duration.takeIf { it != androidx.media3.common.C.TIME_UNSET } ?: (durationSeconds?.times(1000L) ?: 0L)
+                checkCompletionCleanup(currentPosition, dur, ended = false)
                 val savedPosition = lastSavedPosition
                 if (savedPosition == null || currentPosition - savedPosition !in 0..2000) {
                     lastSavedPosition = currentPosition
@@ -2764,11 +3134,40 @@ class ExoPlayerService : BasePlaybackService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        networkSwitchCallback?.let {
+            try {
+                (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(it)
+            } catch (_: Exception) {
+            }
+            networkSwitchCallback = null
+        }
+        batteryReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Exception) {
+            }
+            batteryReceiver = null
+        }
+        sleepTimer?.cancel()
+        sleepTimerFadeJob?.cancel()
+        bufferingPillJob?.cancel()
+        offlineReconnectJob?.cancel()
+        adDelayJob?.cancel()
         player?.release()
         secondaryPlayer?.release()
         session?.release()
         bitmapLoadJob?.cancel()
         notificationManager?.cancel(NOTIFICATION_ID)
+        val deleteId = pendingDeleteOfflineVideoId
+        pendingDeleteOfflineVideoId = null
+        if (deleteId != null && !completionHandled && prefs().getBoolean(C.DOWNLOAD_AUTO_DELETE_WATCHED, false)) {
+            completionHandled = true
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                xtraModule.offlineVideosRepository.getById(deleteId)?.let { video ->
+                    PassiveFeatures.deleteOfflineVideo(applicationContext, xtraModule.offlineVideosRepository, video, keepFiles = false)
+                }
+            }
+        }
     }
 
     class CustomHlsPlaylistParserFactory: HlsPlaylistParserFactory {

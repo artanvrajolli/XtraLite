@@ -88,6 +88,15 @@
             android:visibility="gone"
             tools:visibility="visible" />
 
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/menuNightDim"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="?attr/selectableItemBackground"
+            android:padding="12dp"
+            android:text="@string/player_night_dim"
+            android:textAppearance="?attr/textAppearanceBodyMedium" />
+
         <TextView
             android:id="@+id/menuViewerList"
             android:layout_width="match_parent"
@@ -230,6 +239,31 @@
             android:textAppearance="?attr/textAppearanceBodyMedium"
             android:visibility="gone"
             tools:visibility="visible" />
+
+        <LinearLayout
+            android:id="@+id/menuDataUsage"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="12dp"
+            android:visibility="gone"
+            tools:visibility="visible">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/data_used"
+                android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+            <TextView
+                android:id="@+id/dataUsageValue"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textAppearance="?attr/textAppearanceBodyMedium"
+                android:textColor="?android:attr/textColorSecondary"
+                tools:text="42.6 MB" />
+
+        </LinearLayout>
 
     </LinearLayout>
 </androidx.core.widget.NestedScrollView>

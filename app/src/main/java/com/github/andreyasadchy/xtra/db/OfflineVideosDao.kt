@@ -26,6 +26,9 @@ interface OfflineVideosDao {
     @Query("SELECT * FROM videos WHERE status = ${OfflineVideo.STATUS_WAITING_FOR_WIFI}")
     fun getWaitingDownloads(): List<OfflineVideo>
 
+    @Query("SELECT * FROM videos WHERE status = ${OfflineVideo.STATUS_DOWNLOADED}")
+    fun getDownloadedList(): List<OfflineVideo>
+
     @Query("SELECT * FROM videos WHERE videoId = :id")
     fun getByVideoId(id: String): List<OfflineVideo>
 

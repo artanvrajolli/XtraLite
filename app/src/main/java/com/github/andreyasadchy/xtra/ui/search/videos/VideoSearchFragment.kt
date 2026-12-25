@@ -15,6 +15,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.paging.LoadState
 import androidx.paging.PagingDataAdapter
+import androidx.paging.filter
 import androidx.recyclerview.widget.RecyclerView
 import com.github.andreyasadchy.xtra.R
 import com.github.andreyasadchy.xtra.databinding.CommonRecyclerViewLayoutBinding
@@ -28,9 +29,11 @@ import com.github.andreyasadchy.xtra.ui.search.SearchPagerFragment
 import com.github.andreyasadchy.xtra.ui.search.Searchable
 import com.github.andreyasadchy.xtra.ui.search.videos.VideoSearchViewModel.Companion.VideoSearchViewModelFactory
 import com.github.andreyasadchy.xtra.util.C
+import com.github.andreyasadchy.xtra.util.PassiveFeatures
 import com.github.andreyasadchy.xtra.util.TwitchApiHelper
 import com.github.andreyasadchy.xtra.util.prefs
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 class VideoSearchFragment : PagedListFragment(), Searchable {
@@ -86,10 +89,24 @@ class VideoSearchFragment : PagedListFragment(), Searchable {
 
     override fun initialize() {
         with(binding) {
+            val hideWatched = requireContext().prefs().getBoolean(C.PLAYER_USE_VIDEO_POSITIONS, true) &&
+                    requireContext().prefs().getString(C.UI_WATCHED_VODS, "dim") == "hide"
             viewLifecycleOwner.lifecycleScope.launch {
                 repeatOnLifecycle(Lifecycle.State.STARTED) {
-                    viewModel.flow.collectLatest { pagingData ->
-                        pagingAdapter.submitData(pagingData)
+                    if (hideWatched) {
+                        combine(viewModel.flow, viewModel.positions) { pagingData, positions ->
+                            val posMap = positions.associateBy { it.id }
+                            pagingData.filter { video ->
+                                val pos = video.id?.toLongOrNull()?.let { posMap[it]?.position }
+                                !PassiveFeatures.isVideoWatched(pos, video.durationSeconds)
+                            }
+                        }.collectLatest { pagingData ->
+                            pagingAdapter.submitData(pagingData)
+                        }
+                    } else {
+                        viewModel.flow.collectLatest { pagingData ->
+                            pagingAdapter.submitData(pagingData)
+                        }
                     }
                 }
             }

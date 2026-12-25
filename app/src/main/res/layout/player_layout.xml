@@ -10,10 +10,29 @@
     tools:visibility="visible">
 
     <View
+        android:id="@+id/controlsScrim"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:alpha="0.4"
         android:background="@android:color/black" />
+
+    <View
+        android:id="@+id/oledTopBar"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_alignParentTop="true"
+        android:layout_alignBottom="@id/topLeftLayout"
+        android:background="@android:color/black"
+        android:visibility="gone" />
+
+    <View
+        android:id="@+id/oledBottomBar"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_alignTop="@id/bottomLeftLayout"
+        android:layout_alignParentBottom="true"
+        android:background="@android:color/black"
+        android:visibility="gone" />
 
     <ImageButton
         android:id="@+id/playPause"
@@ -146,6 +165,17 @@
                 app:autoSizeTextType="uniform"
                 tools:text="game"
                 tools:visibility="visible" />
+
+            <TextView
+                android:id="@+id/dataUsageInfo"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textColor="#CCFFFFFF"
+                android:textSize="11sp"
+                android:visibility="gone"
+                tools:text="42.6 MB" />
 
         </LinearLayout>
 
@@ -404,6 +434,17 @@
                 tools:text="13.3K" />
 
         </LinearLayout>
+
+        <TextView
+            android:id="@+id/vodTimeInfo"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="5dp"
+            android:layout_marginBottom="7dp"
+            android:textColor="#E6FFFFFF"
+            android:textSize="12sp"
+            android:visibility="gone"
+            tools:text="42:10 left · Ends 22:24" />
 
     </LinearLayout>
 

@@ -120,6 +120,8 @@ class PlayerViewModel(
     }
 
     val stream = MutableStateFlow<Stream?>(null)
+    val positions = playerRepository.loadVideoPositions()
+    val bookmarks = bookmarksRepository.getAllFlow()
     private var streamUpdateJob: Job? = null
     val unlistedVideoQualities = MutableStateFlow<String?>(null)
     val isBookmarked = MutableStateFlow<Boolean?>(null)

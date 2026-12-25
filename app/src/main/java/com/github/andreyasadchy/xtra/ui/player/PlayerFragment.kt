@@ -22,11 +22,13 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.text.format.DateFormat
 import android.text.format.DateUtils
+import android.text.format.Formatter
 import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.RoundedCorner
 import android.view.VelocityTracker
 import android.view.View
@@ -60,6 +62,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.TimeBar
 import androidx.navigation.fragment.findNavController
+import androidx.paging.filter
 import androidx.recyclerview.widget.LinearLayoutManager
 import coil3.imageLoader
 import coil3.request.ImageRequest
@@ -84,6 +87,7 @@ import com.github.andreyasadchy.xtra.ui.main.MainActivity
 import com.github.andreyasadchy.xtra.ui.player.PlayerViewModel.Companion.PlayerViewModelFactory
 import com.github.andreyasadchy.xtra.util.C
 import com.github.andreyasadchy.xtra.util.CastManager
+import com.github.andreyasadchy.xtra.util.PassiveFeatures
 import com.github.andreyasadchy.xtra.util.TwitchApiHelper
 import com.github.andreyasadchy.xtra.util.getAlertDialogBuilder
 import com.github.andreyasadchy.xtra.util.prefs
@@ -103,7 +107,9 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import java.util.Date
 import kotlin.math.max
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
@@ -148,6 +154,13 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     private var backgroundVisible = false
     private var batteryOverlayJob: Job? = null
     private var channelLiveJob: Job? = null
+    private var orientationListener: OrientationEventListener? = null
+    private var pendingSensorLandscape: Boolean? = null
+    private var pendingSensorSinceMs = 0L
+    private var manualOrientationLock: Boolean? = null
+    private var currentStreamStatus = BasePlaybackService.StreamStatus.NORMAL
+    private var currentAdAudioMode: String? = null
+    private var secondaryBackgroundColor: Int? = null
 
     private var castContext: CastContext? = null
     private val castSessionListener = object : SessionManagerListener<CastSession> {
@@ -189,6 +202,8 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     open fun getSkipSilence(): Boolean? = null
     open fun setSkipSilence(enabled: Boolean) {}
     open fun changeVolume(volume: Float) {}
+    open fun setSleepTimerFadeScale(scale: Float) {}
+    open fun getSessionDataUsageBytes(): Long = 0L
     open fun updateProgress() {}
     open fun restartPlayer() {}
     open fun toggleAudioCompressor() {}
@@ -240,8 +255,9 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             viewLifecycleOwner.lifecycleScope.launch {
                 repeatOnLifecycle(Lifecycle.State.STARTED) {
                     var previousTimeLeft = (activity as? MainActivity)?.getSleepTimerTimeLeft() ?: 0
+                    var wasFading = false
                     while (true) {
-                        delay(1000)
+                        delay(250)
                         val timeLeft = (activity as? MainActivity)?.getSleepTimerTimeLeft() ?: 0
                         // only on a normal countdown tick, not when the timer was just started or changed
                         if (timeLeft > 0L && previousTimeLeft - timeLeft in 0L..5_000L) {
@@ -249,10 +265,27 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                                 showSleepTimerOverlay(it)
                             }
                         }
+                        val fadeSeconds = requireContext().prefs().getString(C.SLEEP_TIMER_FADE_OUT, "15")?.toIntOrNull() ?: 15
+                        if (timeLeft > 0L && fadeSeconds > 0) {
+                            val fadeMs = fadeSeconds * 1000L
+                            if (timeLeft <= fadeMs) {
+                                wasFading = true
+                                setSleepTimerFadeScale(PassiveFeatures.sleepTimerFadeScale(timeLeft, fadeMs))
+                            } else if (wasFading) {
+                                wasFading = false
+                                setSleepTimerFadeScale(1f)
+                            }
+                        } else if (wasFading) {
+                            wasFading = false
+                            setSleepTimerFadeScale(1f)
+                        }
                         previousTimeLeft = timeLeft
                     }
                 }
             }
+            setUpOrientationListener()
+            applyOledBars()
+            applyNightDim()
             val ignoreCutouts = requireContext().prefs().getBoolean(C.UI_DRAW_BEHIND_CUTOUTS, false)
             val cornerPadding = requireContext().prefs().getBoolean(C.PLAYER_ROUNDED_CORNER_PADDING, false)
             ViewCompat.setOnApplyWindowInsetsListener(view) { _, windowInsets ->
@@ -645,6 +678,8 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
                         override fun onScrubMove(timeBar: TimeBar, position: Long) {
                             binding.playerControls.position.text = DateUtils.formatElapsedTime(position / 1000)
+                            val dur = getTotalDuration() ?: (playbackService?.durationSeconds?.times(1000L) ?: 0L)
+                            updateVodTimeAndDataUsage(position, dur)
                         }
 
                         override fun onScrubStop(timeBar: TimeBar, position: Long, canceled: Boolean) {
@@ -1186,9 +1221,33 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 TwitchApiHelper.getHelixHeaders(requireContext()),
                 requireContext().prefs().getBoolean(C.ENABLE_INTEGRITY, false),
             )
+            val usePositions = requireContext().prefs().getBoolean(C.PLAYER_USE_VIDEO_POSITIONS, true)
+            val hideWatched = usePositions && requireContext().prefs().getString(C.UI_WATCHED_VODS, "dim") == "hide"
             viewLifecycleOwner.lifecycleScope.launch {
                 repeatOnLifecycle(Lifecycle.State.STARTED) {
-                    viewModel.channelVideos.collectLatest { adapter.submitData(it) }
+                    if (hideWatched) {
+                        combine(viewModel.channelVideos, viewModel.positions) { pagingData, positions ->
+                            val posMap = positions.associateBy { it.id }
+                            pagingData.filter { video ->
+                                val pos = video.id?.toLongOrNull()?.let { posMap[it]?.position }
+                                !PassiveFeatures.isVideoWatched(pos, video.durationSeconds)
+                            }
+                        }.collectLatest { adapter.submitData(it) }
+                    } else {
+                        viewModel.channelVideos.collectLatest { adapter.submitData(it) }
+                    }
+                }
+            }
+            if (usePositions) {
+                viewLifecycleOwner.lifecycleScope.launch {
+                    repeatOnLifecycle(Lifecycle.State.STARTED) {
+                        viewModel.positions.collectLatest { adapter.setVideoPositions(it) }
+                    }
+                }
+            }
+            viewLifecycleOwner.lifecycleScope.launch {
+                repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    viewModel.bookmarks.collectLatest { adapter.setBookmarksList(it) }
                 }
             }
         }
@@ -1371,6 +1430,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                         fullscreen.setImageResource(R.drawable.baseline_fullscreen_black_24)
                         fullscreen.setOnClickListener {
                             showController(force = true)
+                            manualOrientationLock = true
                             requireActivity().requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                         }
                     }
@@ -1428,6 +1488,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                         fullscreen.setImageResource(R.drawable.baseline_fullscreen_exit_black_24)
                         fullscreen.setOnClickListener {
                             showController(force = true)
+                            manualOrientationLock = false
                             requireActivity().requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                             requireActivity().requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
                         }
@@ -1443,6 +1504,202 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             }
         }
         updateBatteryOverlaySchedule()
+        updateFullscreenClockVisibility()
+        updateStatusPill()
+        applyOledBars()
+        applyNightDim()
+    }
+
+    private fun setUpOrientationListener() {
+        orientationListener?.disable()
+        orientationListener = object : OrientationEventListener(requireContext()) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN || !isAdded || !isResumed || !isMaximized) {
+                    pendingSensorLandscape = null
+                    return
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && requireActivity().isInPictureInPictureMode) {
+                    pendingSensorLandscape = null
+                    return
+                }
+                val sensorLandscape = when {
+                    orientation in 65..115 || orientation in 245..295 -> true
+                    orientation <= 25 || orientation >= 335 || orientation in 155..205 -> false
+                    else -> {
+                        pendingSensorLandscape = null
+                        return
+                    }
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (pendingSensorLandscape != sensorLandscape) {
+                    pendingSensorLandscape = sensorLandscape
+                    pendingSensorSinceMs = now
+                    return
+                }
+                if (now - pendingSensorSinceMs < 600L) {
+                    return
+                }
+                val manual = manualOrientationLock
+                if (manual != null) {
+                    if (sensorLandscape == manual) {
+                        manualOrientationLock = null
+                        val systemAutoRotate = Settings.System.getInt(
+                            requireContext().contentResolver,
+                            Settings.System.ACCELEROMETER_ROTATION,
+                            0
+                        ) == 1
+                        if (systemAutoRotate) {
+                            requireActivity().requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                        }
+                    }
+                    return
+                }
+                if (!requireContext().prefs().getBoolean(C.PLAYER_AUTO_FULLSCREEN, true)) {
+                    return
+                }
+                if (sensorLandscape && isPortrait) {
+                    requireActivity().requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                } else if (!sensorLandscape && !isPortrait) {
+                    val act = requireActivity()
+                    act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    val systemAutoRotate = Settings.System.getInt(
+                        requireContext().contentResolver,
+                        Settings.System.ACCELEROMETER_ROTATION,
+                        0
+                    ) == 1
+                    if (systemAutoRotate) {
+                        act.lifecycleScope.launch {
+                            delay(500.milliseconds)
+                            if (isAdded) {
+                                act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun updateOrientationListenerState() {
+        val listener = orientationListener ?: return
+        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity?.isInPictureInPictureMode == true
+        if (isResumed && isMaximized && !inPip && listener.canDetectOrientation()) {
+            listener.enable()
+        } else {
+            listener.disable()
+            pendingSensorLandscape = null
+        }
+    }
+
+    private fun updateFullscreenClockVisibility() {
+        val b = _binding ?: return
+        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity?.isInPictureInPictureMode == true
+        val mode = context?.prefs()?.getString(C.PLAYER_FULLSCREEN_CLOCK, "battery") ?: "battery"
+        b.fullscreenClock.isVisible = isResumed && !isPortrait && isMaximized && !inPip && mode == "always" && !b.playerControls.root.isVisible
+    }
+
+    protected fun updateVodTimeAndDataUsage(currentPosition: Long, duration: Long) {
+        val b = _binding ?: return
+        val ctx = context ?: return
+        val prefs = ctx.prefs()
+        val isStream = playbackService?.type == BasePlaybackService.STREAM
+        with(b.playerControls) {
+            if (!isStream && duration > 0L) {
+                val mode = prefs.getString(C.PLAYER_VOD_TIME_MODE, "both") ?: "both"
+                if (mode != "off") {
+                    val remainingMs = PassiveFeatures.remainingDurationMs(currentPosition, duration, getCurrentSpeed() ?: 1f)
+                    val remainingStr = DateUtils.formatElapsedTime(remainingMs / 1000L)
+                    val finishStr = DateFormat.getTimeFormat(ctx).format(Date(System.currentTimeMillis() + remainingMs))
+                    vodTimeInfo.text = when (mode) {
+                        "remaining" -> getString(R.string.vod_time_remaining_fmt, remainingStr)
+                        "finish" -> getString(R.string.vod_time_finish_fmt, finishStr)
+                        else -> getString(R.string.vod_time_both_fmt, remainingStr, finishStr)
+                    }
+                    vodTimeInfo.visibility = View.VISIBLE
+                } else {
+                    vodTimeInfo.visibility = View.GONE
+                }
+            } else {
+                vodTimeInfo.visibility = View.GONE
+            }
+
+            if (playbackService?.type != BasePlaybackService.OFFLINE_VIDEO && prefs.getBoolean(C.PLAYER_SHOW_DATA_USAGE, true)) {
+                val bytes = getSessionDataUsageBytes()
+                if (bytes > 0L) {
+                    dataUsageInfo.text = "${getString(R.string.data_used)}: ${Formatter.formatShortFileSize(ctx, bytes)}"
+                    dataUsageInfo.visibility = View.VISIBLE
+                } else {
+                    dataUsageInfo.visibility = View.GONE
+                }
+            } else {
+                dataUsageInfo.visibility = View.GONE
+            }
+        }
+    }
+
+    protected fun updateStatusPill(
+        status: BasePlaybackService.StreamStatus = currentStreamStatus,
+        adAudioMode: String? = currentAdAudioMode,
+    ) {
+        currentStreamStatus = status
+        currentAdAudioMode = adAudioMode
+        val b = _binding ?: return
+        val ctx = context ?: return
+        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity?.isInPictureInPictureMode == true
+        if (!isMaximized || inPip) {
+            b.statusPill.visibility = View.GONE
+            return
+        }
+        val showStreamStatus = ctx.prefs().getBoolean(C.PLAYER_STREAM_STATUS_PILL, true)
+        val textRes = when {
+            showStreamStatus && status == BasePlaybackService.StreamStatus.OFFLINE -> R.string.status_stream_offline
+            showStreamStatus && status == BasePlaybackService.StreamStatus.RECONNECTING -> R.string.status_reconnecting
+            adAudioMode == "mute" -> R.string.ad_muted_pill
+            adAudioMode == "dim" -> R.string.ad_dimmed_pill
+            showStreamStatus && status == BasePlaybackService.StreamStatus.BUFFERING -> R.string.status_buffering
+            else -> null
+        }
+        if (textRes != null) {
+            b.statusPill.setText(textRes)
+            b.statusPill.visibility = View.VISIBLE
+        } else {
+            b.statusPill.visibility = View.GONE
+        }
+    }
+
+    fun applyOledBars() {
+        val b = _binding ?: return
+        val ctx = context ?: return
+        val oled = ctx.prefs().getBoolean(C.PLAYER_OLED_BARS, false)
+        b.playerControls.oledTopBar.isVisible = oled
+        b.playerControls.oledBottomBar.isVisible = oled
+        b.playerControls.controlsScrim.alpha = if (oled) 0.15f else 0.4f
+        if (oled) {
+            b.secondaryLayout.setBackgroundColor(Color.BLACK)
+        } else {
+            val defaultBg = secondaryBackgroundColor ?: MaterialColors.getColor(
+                b.secondaryLayout,
+                android.R.attr.colorBackground
+            ).also { secondaryBackgroundColor = it }
+            b.secondaryLayout.setBackgroundColor(defaultBg)
+        }
+        if (backgroundVisible) {
+            enableBackground()
+        }
+    }
+
+    fun applyNightDim() {
+        val b = _binding ?: return
+        val ctx = context ?: return
+        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity?.isInPictureInPictureMode == true
+        val enabled = ctx.prefs().getBoolean(C.PLAYER_NIGHT_DIM, false)
+        if (enabled && isMaximized && !inPip) {
+            val level = ctx.prefs().getInt(C.PLAYER_NIGHT_DIM_LEVEL, 45).coerceIn(10, 80)
+            b.nightDimOverlay.alpha = level / 100f
+            b.nightDimOverlay.visibility = View.VISIBLE
+        } else {
+            b.nightDimOverlay.visibility = View.GONE
+        }
     }
 
     private fun updateBatteryOverlaySchedule() {
@@ -1495,7 +1752,13 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             BatteryManager.BATTERY_STATUS_DISCHARGING -> R.string.battery_discharging
             else -> R.string.battery_status_unknown
         }
-        binding.batteryOverlay.text = getString(R.string.player_battery_status, percent, getString(state))
+        val clockMode = requireContext().prefs().getString(C.PLAYER_FULLSCREEN_CLOCK, "battery") ?: "battery"
+        binding.batteryOverlay.text = if (clockMode == "battery") {
+            val timeText = DateFormat.getTimeFormat(requireContext()).format(Date())
+            getString(R.string.player_battery_clock_status, timeText, percent, getString(state))
+        } else {
+            getString(R.string.player_battery_status, percent, getString(state))
+        }
         binding.batteryOverlay.visibility = View.VISIBLE
     }
 
@@ -1955,6 +2218,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                                     controllerIsAnimating = true
                                     if (view != null) {
                                         binding.playerControls.root.visibility = View.VISIBLE
+                                        updateFullscreenClockVisibility()
+                                        val pos = getCurrentPosition() ?: 0L
+                                        val dur = getTotalDuration() ?: (playbackService?.durationSeconds?.times(1000L) ?: 0L)
+                                        updateVodTimeAndDataUsage(pos, dur)
                                     }
                                 }
 
@@ -1982,6 +2249,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 binding.playerControls.root.removeCallbacks(controllerHideAction)
                 binding.playerControls.root.alpha = 1f
                 binding.playerControls.root.visibility = View.VISIBLE
+                updateFullscreenClockVisibility()
+                val pos = getCurrentPosition() ?: 0L
+                val dur = getTotalDuration() ?: (playbackService?.durationSeconds?.times(1000L) ?: 0L)
+                updateVodTimeAndDataUsage(pos, dur)
                 if (controllerAutoHide && controllerHideOnTouch && !binding.playerControls.progressBar.isPressed) {
                     binding.playerControls.root.postDelayed(controllerHideAction, 3000)
                 }
@@ -2005,6 +2276,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                             setListener(null)
                             if (view != null) {
                                 binding.playerControls.root.visibility = View.GONE
+                                updateFullscreenClockVisibility()
                             }
                         }
                     }
@@ -2016,6 +2288,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 controllerAnimation?.cancel()
                 binding.playerControls.root.alpha = 0f
                 binding.playerControls.root.visibility = View.GONE
+                updateFullscreenClockVisibility()
             }
         }
     }
@@ -2040,8 +2313,9 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
     private fun enableBackground() {
         backgroundVisible = true
+        val oled = context?.prefs()?.getBoolean(C.PLAYER_OLED_BARS, false) == true
         binding.playerBackground.setBackgroundColor(
-            if (isPortrait) {
+            if (isPortrait && !oled) {
                 backgroundColor ?: MaterialColors.getColor(binding.playerBackground, com.google.android.material.R.attr.colorSurface).also { backgroundColor = it }
             } else {
                 Color.BLACK
@@ -2162,10 +2436,17 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             useController = false
         }
         updateBatteryOverlaySchedule()
+        updateFullscreenClockVisibility()
+        updateOrientationListenerState()
+        updateStatusPill()
+        applyOledBars()
+        applyNightDim()
     }
 
     override fun onPause() {
         stopBatteryOverlay()
+        orientationListener?.disable()
+        pendingSensorLandscape = null
         super.onPause()
     }
 
@@ -2217,6 +2498,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 controllerAnimation?.cancel()
                 binding.playerControls.root.alpha = 0f
                 binding.playerControls.root.visibility = View.GONE
+                updateFullscreenClockVisibility()
                 // player dialog
                 (childFragmentManager.findFragmentByTag("closeOnPip") as? BottomSheetDialogFragment)?.dismiss()
             } else {
@@ -2229,6 +2511,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         } else {
             updateBatteryOverlaySchedule()
         }
+        updateFullscreenClockVisibility()
+        updateOrientationListenerState()
+        updateStatusPill()
+        applyNightDim()
     }
 
     override fun onStop() {
@@ -2241,7 +2527,12 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         hideSwipeHint()
         with(binding) {
             isMaximized = false
+            manualOrientationLock = null
             stopBatteryOverlay()
+            updateFullscreenClockVisibility()
+            updateOrientationListenerState()
+            updateStatusPill()
+            applyNightDim()
             hideSleepTimerOverlay.run()
             backPressedCallback.remove()
             useController = false
@@ -2310,6 +2601,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         with(binding) {
             isMaximized = true
             updateBatteryOverlaySchedule()
+            updateFullscreenClockVisibility()
+            updateOrientationListenerState()
+            updateStatusPill()
+            applyNightDim()
             requireActivity().onBackPressedDispatcher.addCallback(this@PlayerFragment, backPressedCallback)
             useController = true
             if (!controllerHideOnTouch) {
@@ -2486,6 +2781,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         if (lockScreen != requireContext().prefs().getBoolean(C.SLEEP_TIMER_LOCK, false)) {
             requireContext().prefs().edit { putBoolean(C.SLEEP_TIMER_LOCK, lockScreen) }
         }
+        setSleepTimerFadeScale(1f)
         (activity as? MainActivity)?.setSleepTimer(durationMs)
     }
 
@@ -2500,8 +2796,12 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 requireContext().prefs().getString(C.PLAYER_SPEED_LIST, "0.25\n0.5\n0.75\n1.0\n1.25\n1.5\n1.75\n2.0\n3.0\n4.0\n8.0")?.split("\n")?.let { speeds ->
                     speeds.getOrNull(index)?.toFloatOrNull()?.let { speed ->
                         setPlaybackSpeed(speed)
-                        requireContext().prefs().edit { putFloat(C.PLAYER_SPEED, speed) }
+                        val channelKey = playbackService?.channelId?.takeIf { it.isNotBlank() } ?: playbackService?.channelLogin
+                        PassiveFeatures.saveChannelSpeed(requireContext(), channelKey, speed)
                         (childFragmentManager.findFragmentByTag("closeOnPip") as? PlayerSettingsDialog?)?.setSpeed(speed.toString())
+                        val pos = getCurrentPosition() ?: 0L
+                        val dur = getTotalDuration() ?: (playbackService?.durationSeconds?.times(1000L) ?: 0L)
+                        updateVodTimeAndDataUsage(pos, dur)
                     }
                 }
             }
@@ -2585,6 +2885,11 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
     override fun onDestroyView() {
         stopBatteryOverlay()
+        orientationListener?.disable()
+        orientationListener = null
+        if (manualOrientationLock != null || requireContext().prefs().getBoolean(C.PLAYER_AUTO_FULLSCREEN, true)) {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        }
         binding.sleepTimerOverlay.removeCallbacks(hideSleepTimerOverlay)
         super.onDestroyView()
         resetBrightness()

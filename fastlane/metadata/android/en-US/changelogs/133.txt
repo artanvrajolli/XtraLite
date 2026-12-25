@@ -1,0 +1,4 @@
+* Sleep timer audio fade-out, per-channel playback speed, auto-resume rewind, and auto-fullscreen on rotate
+* Auto-switch quality on Wi-Fi / mobile data, mute/dim during ads, and low-battery auto-pause
+* Fullscreen clock, VOD time remaining & finish time, stream status & auto-reconnect pill, and session data usage counter
+* Watched badges, dim/hide watched VODs, watched bookmark actions, auto-delete finished/old downloads, quiet hours for live notifications, OLED pitch-black player bars, and night dim filter

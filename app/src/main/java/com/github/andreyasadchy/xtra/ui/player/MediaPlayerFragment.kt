@@ -23,6 +23,7 @@ import com.github.andreyasadchy.xtra.ui.game.GameMediaFragmentDirections
 import com.github.andreyasadchy.xtra.ui.game.GamePagerFragmentDirections
 import com.github.andreyasadchy.xtra.ui.main.MainActivity
 import com.github.andreyasadchy.xtra.util.C
+import com.github.andreyasadchy.xtra.util.PassiveFeatures
 import com.github.andreyasadchy.xtra.util.prefs
 
 @OptIn(UnstableApi::class)
@@ -169,6 +170,12 @@ class MediaPlayerFragment : PlayerFragment() {
                     binding.playerSurface.visibility = View.GONE
                 }
             }
+
+            override fun onQualityChanged() {
+                if (view != null) {
+                    setQualityText()
+                }
+            }
         }
         val callback = object : SurfaceHolder.Callback {
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
@@ -284,7 +291,8 @@ class MediaPlayerFragment : PlayerFragment() {
         return if (playbackService?.type == BasePlaybackService.STREAM) {
             1f
         } else {
-            requireContext().prefs().getFloat(C.PLAYER_SPEED, 1f)
+            val channelKey = playbackService?.channelId?.takeIf { it.isNotBlank() } ?: playbackService?.channelLogin
+            PassiveFeatures.getChannelSpeed(requireContext(), channelKey)
         }
     }
 
@@ -311,6 +319,7 @@ class MediaPlayerFragment : PlayerFragment() {
             if (player.isPlaying) {
                 player.pause()
             } else {
+                playbackService?.applyResumeRewindIfNeeded()
                 player.start()
             }
             playbackService?.updatePlayingState()
@@ -360,12 +369,19 @@ class MediaPlayerFragment : PlayerFragment() {
         playbackService?.player?.setVolume(volume, volume)
     }
 
+    override fun setSleepTimerFadeScale(scale: Float) {
+        playbackService?.setSleepTimerFadeScale(scale)
+    }
+
     override fun updateProgress() {
         with(binding.playerControls) {
             if (root.isVisible && !progressBar.isPressed) {
                 val currentPosition = playbackService?.player?.currentPosition?.toLong() ?: 0
+                val totalDuration = playbackService?.player?.duration?.takeIf { it > 0 }?.toLong()
+                    ?: (playbackService?.durationSeconds?.times(1000L) ?: 0L)
                 position.text = DateUtils.formatElapsedTime(currentPosition / 1000)
                 progressBar.setPosition(currentPosition)
+                updateVodTimeAndDataUsage(currentPosition, totalDuration)
                 root.removeCallbacks(updateProgressAction)
                 playbackService?.player?.let { player ->
                     if (player.isPlaying) {

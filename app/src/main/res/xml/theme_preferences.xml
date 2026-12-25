@@ -89,4 +89,12 @@
         app:iconSpaceReserved="false"
         app:singleLineTitle="false" />
 
+    <SwitchPreferenceCompat
+        android:defaultValue="false"
+        android:key="player_oled_bars"
+        android:summary="@string/player_oled_bars_summary"
+        android:title="@string/player_oled_bars"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
 </androidx.preference.PreferenceScreen>

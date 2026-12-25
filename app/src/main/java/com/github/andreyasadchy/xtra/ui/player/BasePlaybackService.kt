@@ -7,6 +7,7 @@ import com.github.andreyasadchy.xtra.XtraModule
 import com.github.andreyasadchy.xtra.model.PlaybackState
 import com.github.andreyasadchy.xtra.model.VideoQuality
 import com.github.andreyasadchy.xtra.util.C
+import com.github.andreyasadchy.xtra.util.PassiveFeatures
 import com.github.andreyasadchy.xtra.util.prefs
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.serialization.json.JsonArray
@@ -151,16 +152,28 @@ abstract class BasePlaybackService : LifecycleService() {
         xtraModule.playerRepository.savePlaybackStates(listOf(item))
     }
 
-    protected fun setDefaultQuality() {
+    protected fun currentChannelSpeedKey(): String? {
+        return channelId?.takeIf { it.isNotBlank() } ?: channelLogin?.takeIf { it.isNotBlank() }
+    }
+
+    protected fun resolvePlaybackSpeed(): Float {
+        return PassiveFeatures.getChannelSpeed(this, currentChannelSpeedKey())
+    }
+
+    protected fun isCurrentlyCellular(): Boolean {
         val connectivityManager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
         val networkCapabilities = connectivityManager.getNetworkCapabilities(connectivityManager.activeNetwork)
-        val cellular = networkCapabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+        return networkCapabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true &&
+                networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true
+    }
+
+    protected fun resolveDefaultQuality(cellular: Boolean): VideoQuality? {
         val defaultQuality = if (cellular) {
             prefs().getString(C.PLAYER_DEFAULT_CELLULAR_QUALITY, "480")
         } else {
             prefs().getString(C.PLAYER_DEFAULT_QUALITY, "saved")
         }?.substringBefore(" ")
-        quality = when (defaultQuality) {
+        return when (defaultQuality) {
             "saved" -> {
                 val savedQuality = prefs().getString(C.PLAYER_QUALITY, "720p60")?.substringBefore(" ")
                 when (savedQuality) {
@@ -174,6 +187,17 @@ abstract class BasePlaybackService : LifecycleService() {
             VideoQuality.AUDIO_ONLY_QUALITY -> qualities?.find { it.name == VideoQuality.AUDIO_ONLY_QUALITY }
             else -> findQuality(defaultQuality)
         } ?: qualities?.firstOrNull()
+    }
+
+    protected fun setDefaultQuality() {
+        quality = resolveDefaultQuality(isCurrentlyCellular())
+    }
+
+    enum class StreamStatus {
+        NORMAL,
+        BUFFERING,
+        RECONNECTING,
+        OFFLINE,
     }
 
     private fun findQuality(targetQualityString: String?): VideoQuality? {

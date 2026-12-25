@@ -1,6 +1,7 @@
 package com.github.andreyasadchy.xtra.ui.player
 
 import android.os.Bundle
+import android.text.format.Formatter
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -65,6 +66,18 @@ class PlayerSettingsDialog : BottomSheetDialogFragment() {
                         (parentFragment as? PlayerFragment)?.setSkipSilence(isChecked)
                         requireContext().prefs().edit { putBoolean(C.PLAYER_SKIP_SILENCE, isChecked) }
                     }
+                }
+            }
+            menuNightDim.isChecked = requireContext().prefs().getBoolean(C.PLAYER_NIGHT_DIM, false)
+            menuNightDim.setOnCheckedChangeListener { _, isChecked ->
+                requireContext().prefs().edit { putBoolean(C.PLAYER_NIGHT_DIM, isChecked) }
+                (parentFragment as? PlayerFragment)?.applyNightDim()
+            }
+            if (type != BasePlaybackService.OFFLINE_VIDEO && requireContext().prefs().getBoolean(C.PLAYER_SHOW_DATA_USAGE, true)) {
+                val bytes = (parentFragment as? PlayerFragment)?.getSessionDataUsageBytes() ?: 0L
+                if (bytes > 0L) {
+                    menuDataUsage.visibility = View.VISIBLE
+                    dataUsageValue.text = Formatter.formatShortFileSize(requireContext(), bytes)
                 }
             }
             if ((parentFragment as? PlayerFragment)?.canWatchFullVideo() == true) {

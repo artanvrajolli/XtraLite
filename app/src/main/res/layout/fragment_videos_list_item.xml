@@ -45,6 +45,27 @@
             app:layout_constraintTop_toTopOf="parent"
             tools:text="13:37" />
 
+        <TextView
+            android:id="@+id/watchedBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_watched_badge"
+            android:paddingStart="6dp"
+            android:paddingTop="1dp"
+            android:paddingEnd="6dp"
+            android:paddingBottom="1dp"
+            android:text="@string/watched"
+            android:textAllCaps="true"
+            android:textColor="@android:color/white"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:visibility="gone"
+            app:layout_constraintBottom_toBottomOf="@id/duration"
+            app:layout_constraintStart_toEndOf="@id/duration"
+            app:layout_constraintTop_toTopOf="@id/duration"
+            tools:visibility="visible" />
+
         <com.github.andreyasadchy.xtra.ui.view.TextWithShadow
             android:id="@+id/type"
             style="@style/ThumbnailItem"
@@ -60,8 +81,11 @@
             android:layout_height="wrap_content"
             android:layoutDirection="ltr"
             android:visibility="gone"
+            app:indicatorColor="@color/liveStreamRed"
+            app:layout_constraintBottom_toBottomOf="@id/thumbnail"
             app:layout_constraintStart_toStartOf="parent"
-            app:layout_constraintTop_toBottomOf="@id/thumbnail"
+            app:trackColor="#66000000"
+            app:trackThickness="3dp"
             tools:visibility="visible" />
 
         <ImageView

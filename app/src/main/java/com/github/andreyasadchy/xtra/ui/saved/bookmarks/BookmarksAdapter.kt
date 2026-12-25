@@ -28,6 +28,7 @@ import com.github.andreyasadchy.xtra.ui.game.GameMediaFragmentDirections
 import com.github.andreyasadchy.xtra.ui.game.GamePagerFragmentDirections
 import com.github.andreyasadchy.xtra.ui.main.MainActivity
 import com.github.andreyasadchy.xtra.util.C
+import com.github.andreyasadchy.xtra.util.PassiveFeatures
 import com.github.andreyasadchy.xtra.util.TwitchApiHelper
 import com.github.andreyasadchy.xtra.util.TwitchApiHelper.getDurationFromSeconds
 import com.github.andreyasadchy.xtra.util.prefs
@@ -243,12 +244,15 @@ class BookmarksAdapter(
                     } else {
                         username.visibility = View.GONE
                     }
+                    val watched = PassiveFeatures.isVideoWatched(position, durationSeconds)
                     if (position != null && durationSeconds != null && durationSeconds > 0L) {
-                        progressBar.progress = (position / (durationSeconds * 10)).toInt()
+                        progressBar.progress = ((position * 100L) / (durationSeconds * 1000L)).toInt().coerceIn(0, 100)
                         progressBar.visibility = View.VISIBLE
                     } else {
                         progressBar.visibility = View.GONE
                     }
+                    watchedBadge.visibility = if (watched) View.VISIBLE else View.GONE
+                    topLayout.alpha = if (watched && context.prefs().getString(C.UI_BOOKMARK_WATCHED_ACTION, "dim") == "dim") 0.5f else 1f
                     val videoTitle = item.title
                     if (!videoTitle.isNullOrBlank()) {
                         title.visibility = View.VISIBLE

@@ -5,8 +5,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -19,10 +22,13 @@ import android.media.audiofx.DynamicsProcessing
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.http.HttpEngine
 import android.net.http.ProxyOptions
 import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
@@ -30,6 +36,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Base64
 import android.view.KeyEvent
 import android.widget.Toast
@@ -49,15 +56,20 @@ import com.github.andreyasadchy.xtra.util.C
 import com.github.andreyasadchy.xtra.util.MediaButtonReceiver
 import com.github.andreyasadchy.xtra.util.NetworkUtils
 import com.github.andreyasadchy.xtra.util.NetworkUtils.executeAsync
+import com.github.andreyasadchy.xtra.util.PassiveFeatures
 import com.github.andreyasadchy.xtra.util.TwitchApiHelper
 import com.github.andreyasadchy.xtra.util.prefs
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import okhttp3.Credentials
 import okhttp3.Request
 import org.chromium.net.CronetEngine
@@ -87,9 +99,18 @@ class MediaPlayerService : BasePlaybackService() {
     private var dynamicsProcessing: DynamicsProcessing? = null
     private var sleepTimer: Timer? = null
     private var sleepTimerEndTime = 0L
+    private var sleepTimerFadeJob: Job? = null
+    private var sleepTimerFadeMultiplier = 1f
     private var lastSavedPosition: Long? = null
     private var savePositionTimer: Timer? = null
     private var stopServiceTimer: Timer? = null
+    private var pausedAtElapsedMs = 0L
+    private var lastIsCellular: Boolean? = null
+    private var networkSwitchCallback: ConnectivityManager.NetworkCallback? = null
+    private var batteryReceiver: BroadcastReceiver? = null
+    private var lowBatteryPausedTriggered = false
+    private var pendingDeleteOfflineVideoId: Int? = null
+    private var completionHandled = false
 
     var seekPosition: Long? = null
     var startPlayer = true
@@ -118,6 +139,7 @@ class MediaPlayerService : BasePlaybackService() {
         fun toast(text: CharSequence, duration: Int)
         fun updateVideoInfo()
         fun changeSurfaceVisibility(visible: Boolean) {}
+        fun onQualityChanged() {}
     }
 
     var serviceListener: Listener? = null
@@ -143,6 +165,7 @@ class MediaPlayerService : BasePlaybackService() {
                         if (player.isPlaying) {
                             player.pause()
                         } else {
+                            applyResumeRewindIfNeeded()
                             player.start()
                         }
                         updatePlayingState()
@@ -225,6 +248,9 @@ class MediaPlayerService : BasePlaybackService() {
                         val params = PlaybackParams()
                         params.speed = speed
                         player.playbackParams = params
+                    }
+                    if (type != STREAM) {
+                        PassiveFeatures.saveChannelSpeed(this@MediaPlayerService, currentChannelSpeedKey(), speed)
                     }
                 }
 
@@ -328,6 +354,9 @@ class MediaPlayerService : BasePlaybackService() {
                 playerListener?.onSeekComplete(player)
             }
             player.setOnCompletionListener { player ->
+                val pos = player.currentPosition.toLong()
+                val dur = player.duration.takeIf { it > 0 }?.toLong() ?: (durationSeconds?.times(1000L) ?: 0L)
+                checkCompletionCleanup(pos, dur, ended = true)
                 updatePlaybackState()
                 updateNotification()
                 playerListener?.onCompletion(player)
@@ -390,6 +419,7 @@ class MediaPlayerService : BasePlaybackService() {
                     }
                 )
             }
+            registerPassiveMonitors()
             start(restorePauseState)
         }
     }
@@ -454,7 +484,7 @@ class MediaPlayerService : BasePlaybackService() {
                                     val volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
                                     player.setVolume(volume, volume)
                                     val params = PlaybackParams()
-                                    params.speed = prefs().getFloat(C.PLAYER_SPEED, 1f)
+                                    params.speed = resolvePlaybackSpeed()
                                     player.playbackParams = params
                                     seekPosition = savedPosition ?: 0
                                     startPlayer = !restorePauseState || !paused
@@ -475,11 +505,17 @@ class MediaPlayerService : BasePlaybackService() {
                     offlineVideoId?.let { id ->
                         val video = xtraModule.offlineVideosRepository.getById(id)
                         if (video != null) {
-                            val playbackPosition = if (prefs().getBoolean(C.PLAYER_USE_VIDEO_POSITIONS, true)) {
+                            val storedWatchPos = if (prefs().getBoolean(C.PLAYER_USE_VIDEO_POSITIONS, true)) {
                                 video.lastWatchPosition
                             } else {
                                 null
-                            } ?: savedPosition ?: 0
+                            }
+                            val rewindSeconds = prefs().getString(C.PLAYER_RESUME_REWIND, "3")?.toIntOrNull() ?: 3
+                            val playbackPosition = if (storedWatchPos != null && storedWatchPos > 0L) {
+                                PassiveFeatures.applyResumeRewind(storedWatchPos, rewindSeconds)
+                            } else {
+                                savedPosition ?: 0L
+                            }
                             chatUrl = video.chatUrl
                             started = true
                             serviceListener?.started()
@@ -497,10 +533,10 @@ class MediaPlayerService : BasePlaybackService() {
                                     serviceListener?.changeSurfaceVisibility(quality?.name != VideoQuality.AUDIO_ONLY_QUALITY)
                                     player.reset()
                                     player.setDataSource(this@MediaPlayerService, url.toUri())
-                                    val volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
+                                    val volume = (prefs().getInt(C.PLAYER_VOLUME, 100) / 100f) * sleepTimerFadeMultiplier
                                     player.setVolume(volume, volume)
                                     val params = PlaybackParams()
-                                    params.speed = prefs().getFloat(C.PLAYER_SPEED, 1f)
+                                    params.speed = resolvePlaybackSpeed()
                                     player.playbackParams = params
                                     seekPosition = playbackPosition
                                     player.prepareAsync()
@@ -874,11 +910,17 @@ class MediaPlayerService : BasePlaybackService() {
 
     private suspend fun loadVideo(restorePauseState: Boolean = false) {
         videoId?.let { videoId ->
-            val playbackPosition = if (prefs().getBoolean(C.PLAYER_USE_VIDEO_POSITIONS, true)) {
+            val storedWatchPos = if (prefs().getBoolean(C.PLAYER_USE_VIDEO_POSITIONS, true)) {
                 videoId.toLongOrNull()?.let { xtraModule.playerRepository.getVideoPosition(it)?.position }
             } else {
                 null
-            } ?: savedPosition ?: 0
+            }
+            val rewindSeconds = prefs().getString(C.PLAYER_RESUME_REWIND, "3")?.toIntOrNull() ?: 3
+            val playbackPosition = if (storedWatchPos != null && storedWatchPos > 0L) {
+                PassiveFeatures.applyResumeRewind(storedWatchPos, rewindSeconds)
+            } else {
+                savedPosition ?: 0L
+            }
             if (qualities.isNullOrEmpty()) {
                 val result = try {
                     xtraModule.playerRepository.loadVideoPlaylistUrl(
@@ -1027,7 +1069,7 @@ class MediaPlayerService : BasePlaybackService() {
                                             val volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
                                             player.setVolume(volume, volume)
                                             val params = PlaybackParams()
-                                            params.speed = prefs().getFloat(C.PLAYER_SPEED, 1f)
+                                            params.speed = resolvePlaybackSpeed()
                                             player.playbackParams = params
                                             seekPosition = playbackPosition
                                             player.prepareAsync()
@@ -1160,7 +1202,7 @@ class MediaPlayerService : BasePlaybackService() {
                             val volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
                             player.setVolume(volume, volume)
                             val params = PlaybackParams()
-                            params.speed = prefs().getFloat(C.PLAYER_SPEED, 1f)
+                            params.speed = resolvePlaybackSpeed()
                             player.playbackParams = params
                             seekPosition = playbackPosition
                             startPlayer = !restorePauseState || !paused
@@ -1298,7 +1340,7 @@ class MediaPlayerService : BasePlaybackService() {
                     val volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
                     player.setVolume(volume, volume)
                     val params = PlaybackParams()
-                    params.speed = prefs().getFloat(C.PLAYER_SPEED, 1f)
+                    params.speed = resolvePlaybackSpeed()
                     player.playbackParams = params
                     seekPosition = savedPosition ?: 0
                     startPlayer = !restorePauseState || !paused
@@ -1787,11 +1829,168 @@ class MediaPlayerService : BasePlaybackService() {
         }
     }
 
+    fun setSleepTimerFadeScale(scale: Float) {
+        sleepTimerFadeMultiplier = scale.coerceIn(0f, 1f)
+        val volume = (prefs().getInt(C.PLAYER_VOLUME, 100) / 100f) * sleepTimerFadeMultiplier
+        player?.setVolume(volume, volume)
+    }
+
+    fun applyResumeRewindIfNeeded() {
+        if ((type == VIDEO || type == OFFLINE_VIDEO) && pausedAtElapsedMs > 0L) {
+            val pausedDuration = SystemClock.elapsedRealtime() - pausedAtElapsedMs
+            pausedAtElapsedMs = 0L
+            if (pausedDuration >= PassiveFeatures.RESUME_REWIND_MIN_PAUSE_MS) {
+                val rewindSeconds = prefs().getString(C.PLAYER_RESUME_REWIND, "3")?.toIntOrNull() ?: 3
+                if (rewindSeconds > 0) {
+                    player?.let { p ->
+                        if (p.currentPosition > 0) {
+                            val target = PassiveFeatures.applyResumeRewind(p.currentPosition.toLong(), rewindSeconds)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                p.seekTo(target, MediaPlayer.SEEK_CLOSEST)
+                            } else {
+                                p.seekTo(target.toInt())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun registerPassiveMonitors() {
+        lastIsCellular = isCurrentlyCellular()
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                handleNetworkTransportChange(networkCapabilities)
+            }
+
+            override fun onAvailable(network: Network) {
+                cm.getNetworkCapabilities(network)?.let { handleNetworkTransportChange(it) }
+            }
+        }
+        try {
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build(),
+                cb
+            )
+            networkSwitchCallback = cb
+        } catch (_: Exception) {
+        }
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent == null) return
+                val threshold = prefs().getString(C.PLAYER_LOW_BATTERY_PAUSE, "15")?.toIntOrNull() ?: 0
+                if (threshold <= 0) {
+                    lowBatteryPausedTriggered = false
+                    return
+                }
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                if (level < 0 || scale <= 0) return
+                val percent = (level * 100f / scale).roundToInt().coerceIn(0, 100)
+                val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
+                val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+                val charging = plugged != 0 || status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+                if (charging || percent > threshold) {
+                    lowBatteryPausedTriggered = false
+                } else if (!lowBatteryPausedTriggered && player?.isPlaying == true) {
+                    lowBatteryPausedTriggered = true
+                    player?.pause()
+                    updatePlayingState()
+                    playerListener?.onIsPlayingChanged()
+                    serviceListener?.toast(getString(R.string.paused_low_battery, percent), Toast.LENGTH_LONG)
+                }
+            }
+        }
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            batteryReceiver = receiver
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun handleNetworkTransportChange(capabilities: NetworkCapabilities) {
+        val isCellular = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        val previous = lastIsCellular
+        lastIsCellular = isCellular
+        if (previous == null || previous == isCellular) return
+        if (!prefs().getBoolean(C.PLAYER_AUTO_SWITCH_QUALITY_NETWORK, true)) return
+        Handler(Looper.getMainLooper()).post {
+            if (!loaded || qualities.isNullOrEmpty() || type == OFFLINE_VIDEO || restoreQuality) return@post
+            val target = resolveDefaultQuality(isCellular) ?: return@post
+            if (target.name != quality?.name || target.url != quality?.url) {
+                changeQuality(target)
+                serviceListener?.changePlayerMode()
+                serviceListener?.onQualityChanged()
+                val label = when (target.name) {
+                    VideoQuality.AUTO_QUALITY -> getString(R.string.auto)
+                    VideoQuality.SOURCE_QUALITY -> getString(R.string.source)
+                    VideoQuality.AUDIO_ONLY_QUALITY -> getString(R.string.audio_only)
+                    else -> target.name ?: ""
+                }
+                val resId = if (isCellular) R.string.switched_quality_mobile else R.string.switched_quality_wifi
+                serviceListener?.toast(getString(resId, label), Toast.LENGTH_SHORT)
+            }
+        }
+    }
+
+    private fun checkCompletionCleanup(positionMs: Long, durationMs: Long, ended: Boolean) {
+        val completed = ended || PassiveFeatures.isVideoCompleted(positionMs, durationMs)
+        if (!completed) return
+        when (type) {
+            VIDEO -> {
+                if (!completionHandled && prefs().getString(C.UI_BOOKMARK_WATCHED_ACTION, "dim") == "remove") {
+                    val id = videoId
+                    if (!id.isNullOrBlank()) {
+                        completionHandled = true
+                        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                            xtraModule.bookmarksRepository.getByVideoId(id)?.let { bookmark ->
+                                xtraModule.bookmarksRepository.delete(bookmark)
+                            }
+                        }
+                    }
+                }
+            }
+            OFFLINE_VIDEO -> {
+                if (prefs().getBoolean(C.DOWNLOAD_AUTO_DELETE_WATCHED, false)) {
+                    val id = offlineVideoId ?: return
+                    if (ended && !completionHandled) {
+                        completionHandled = true
+                        pendingDeleteOfflineVideoId = null
+                        player?.stop()
+                        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                            xtraModule.offlineVideosRepository.getById(id)?.let { video ->
+                                PassiveFeatures.deleteOfflineVideo(applicationContext, xtraModule.offlineVideosRepository, video, keepFiles = false)
+                            }
+                        }
+                        serviceListener?.toast(R.string.download_auto_deleted, Toast.LENGTH_SHORT)
+                    } else if (!completionHandled) {
+                        pendingDeleteOfflineVideoId = id
+                    }
+                }
+            }
+        }
+    }
+
     fun setSleepTimer(duration: Long): Long {
         val endTime = sleepTimerEndTime
         sleepTimer?.cancel()
+        sleepTimerFadeJob?.cancel()
+        sleepTimerFadeJob = null
         sleepTimerEndTime = 0L
-        if (duration > 0L) {
+        if (duration <= 0L) {
+            setSleepTimerFadeScale(1f)
+        } else {
             sleepTimer = Timer().apply {
                 schedule(duration) {
                     Handler(Looper.getMainLooper()).post {
@@ -1804,6 +2003,23 @@ class MediaPlayerService : BasePlaybackService() {
                 }
             }
             sleepTimerEndTime = System.currentTimeMillis() + duration
+            val fadeSeconds = prefs().getString(C.SLEEP_TIMER_FADE_OUT, "15")?.toIntOrNull() ?: 15
+            if (fadeSeconds > 0) {
+                val fadeMs = fadeSeconds * 1000L
+                val end = sleepTimerEndTime
+                sleepTimerFadeJob = lifecycleScope.launch {
+                    val waitMs = (duration - fadeMs).coerceAtLeast(0L)
+                    if (waitMs > 0L) delay(waitMs)
+                    while (isActive) {
+                        val remaining = end - System.currentTimeMillis()
+                        setSleepTimerFadeScale(PassiveFeatures.sleepTimerFadeScale(remaining, fadeMs))
+                        if (remaining <= 0L) break
+                        delay(200L)
+                    }
+                }
+            } else {
+                setSleepTimerFadeScale(1f)
+            }
         }
         return endTime
     }
@@ -1886,6 +2102,8 @@ class MediaPlayerService : BasePlaybackService() {
                         }
                     }
                 }
+                val dur = player.duration.takeIf { it > 0 }?.toLong() ?: (durationSeconds?.times(1000L) ?: 0L)
+                checkCompletionCleanup(player.currentPosition.toLong(), dur, ended = false)
                 runBlocking {
                     xtraModule.playerRepository.deletePlaybackStates()
                 }
@@ -1898,6 +2116,7 @@ class MediaPlayerService : BasePlaybackService() {
         updateNotification()
         player?.let { player ->
             if (player.isPlaying) {
+                pausedAtElapsedMs = 0L
                 if (savePositionTimer == null && type != STREAM) {
                     savePositionTimer = Timer().apply {
                         scheduleAtFixedRate(30000, 30000) {
@@ -1910,6 +2129,9 @@ class MediaPlayerService : BasePlaybackService() {
                 stopServiceTimer?.cancel()
                 stopServiceTimer = null
             } else {
+                if ((type == VIDEO || type == OFFLINE_VIDEO) && pausedAtElapsedMs == 0L) {
+                    pausedAtElapsedMs = SystemClock.elapsedRealtime()
+                }
                 savePositionTimer?.cancel()
                 savePositionTimer = null
                 updateSavedPosition()
@@ -1930,6 +2152,8 @@ class MediaPlayerService : BasePlaybackService() {
         player?.let { player ->
             if (player.duration != -1) {
                 val currentPosition = player.currentPosition.toLong()
+                val dur = player.duration.takeIf { it > 0 }?.toLong() ?: (durationSeconds?.times(1000L) ?: 0L)
+                checkCompletionCleanup(currentPosition, dur, ended = false)
                 val savedPosition = lastSavedPosition
                 if (savedPosition == null || currentPosition - savedPosition !in 0..2000) {
                     lastSavedPosition = currentPosition
@@ -1978,6 +2202,7 @@ class MediaPlayerService : BasePlaybackService() {
                     if (player.isPlaying) {
                         player.pause()
                     } else {
+                        applyResumeRewindIfNeeded()
                         player.start()
                     }
                     updatePlayingState()
@@ -2020,11 +2245,37 @@ class MediaPlayerService : BasePlaybackService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        networkSwitchCallback?.let {
+            try {
+                (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(it)
+            } catch (_: Exception) {
+            }
+            networkSwitchCallback = null
+        }
+        batteryReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Exception) {
+            }
+            batteryReceiver = null
+        }
+        sleepTimer?.cancel()
+        sleepTimerFadeJob?.cancel()
         wifiLock?.release()
         player?.release()
         session?.release()
         bitmapLoadJob?.cancel()
         notificationManager?.cancel(NOTIFICATION_ID)
+        val deleteId = pendingDeleteOfflineVideoId
+        pendingDeleteOfflineVideoId = null
+        if (deleteId != null && !completionHandled && prefs().getBoolean(C.DOWNLOAD_AUTO_DELETE_WATCHED, false)) {
+            completionHandled = true
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                xtraModule.offlineVideosRepository.getById(deleteId)?.let { video ->
+                    PassiveFeatures.deleteOfflineVideo(applicationContext, xtraModule.offlineVideosRepository, video, keepFiles = false)
+                }
+            }
+        }
     }
 
     companion object {
