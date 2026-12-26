@@ -6,10 +6,12 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.appcompat.widget.PopupMenu
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
+import kotlinx.coroutines.launch
 import coil3.imageLoader
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
@@ -273,6 +275,12 @@ class BookmarksAdapter(
                             if (!item.videoId.isNullOrBlank()) {
                                 menu.findItem(R.id.refresh).isVisible = true
                                 menu.findItem(R.id.download).isVisible = true
+                                if (context.prefs().getBoolean(C.PLAYER_USE_VIDEO_POSITIONS, true) && durationSeconds != null && durationSeconds > 0) {
+                                    menu.findItem(R.id.markWatched).apply {
+                                        isVisible = true
+                                        title = context.getString(if (watched) R.string.mark_unwatched else R.string.mark_watched)
+                                    }
+                                }
                             }
                             if (item.type?.lowercase() == "archive" && item.userId != null && context.prefs().getBoolean(C.UI_BOOKMARK_TIME_LEFT, true)) {
                                 menu.findItem(R.id.vodIgnore).isVisible = true
@@ -285,6 +293,11 @@ class BookmarksAdapter(
                             setOnMenuItemClickListener {
                                 when (it.itemId) {
                                     R.id.delete -> deleteVideo(item)
+                                    R.id.markWatched -> {
+                                        fragment.viewLifecycleOwner.lifecycleScope.launch {
+                                            PassiveFeatures.setVideoWatched(context, item.videoId, durationSeconds, !watched)
+                                        }
+                                    }
                                     R.id.download -> showDownloadDialog(
                                         Video(
                                             id = item.videoId,

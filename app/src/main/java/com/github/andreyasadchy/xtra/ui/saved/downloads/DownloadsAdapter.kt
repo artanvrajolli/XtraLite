@@ -9,10 +9,12 @@ import android.view.ViewGroup
 import androidx.appcompat.widget.PopupMenu
 import androidx.core.net.toUri
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import androidx.paging.PagingDataAdapter
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
+import kotlinx.coroutines.launch
 import coil3.imageLoader
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
@@ -104,6 +106,14 @@ class DownloadsAdapter(
                             if (item.url?.toUri()?.scheme == ContentResolver.SCHEME_CONTENT) {
                                 menu.findItem(R.id.shareVideo).isVisible = true
                             }
+                            val itemDur = item.duration
+                            if (itemStatus == OfflineVideo.STATUS_DOWNLOADED && context.prefs().getBoolean(C.PLAYER_USE_VIDEO_POSITIONS, true) && itemDur != null && itemDur > 0L) {
+                                val watched = item.lastWatchPosition != null && item.lastWatchPosition!! >= (itemDur * PassiveFeatures.WATCHED_THRESHOLD_RATIO).toLong()
+                                menu.findItem(R.id.markWatched).apply {
+                                    isVisible = true
+                                    title = context.getString(if (watched) R.string.mark_unwatched else R.string.mark_watched)
+                                }
+                            }
                         }
                     }
                     setOnMenuItemClickListener {
@@ -113,6 +123,13 @@ class DownloadsAdapter(
                             R.id.convertVideo -> convertVideo(item)
                             R.id.moveVideo -> moveVideo(item)
                             R.id.shareVideo -> shareVideo(item)
+                            R.id.markWatched -> {
+                                val itemDur = item.duration
+                                val watched = item.lastWatchPosition != null && itemDur != null && itemDur > 0L && item.lastWatchPosition!! >= (itemDur * PassiveFeatures.WATCHED_THRESHOLD_RATIO).toLong()
+                                fragment.viewLifecycleOwner.lifecycleScope.launch {
+                                    PassiveFeatures.setOfflineVideoWatched(context, item.id, itemDur, !watched)
+                                }
+                            }
                             R.id.delete -> deleteVideo(item)
                             else -> menu.close()
                         }

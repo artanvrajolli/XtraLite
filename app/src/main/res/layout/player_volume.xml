@@ -24,8 +24,9 @@
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_marginTop="1dp"
+        android:stepSize="1.0"
         android:valueFrom="0.0"
-        android:valueTo="100.0"
+        android:valueTo="200.0"
         app:labelBehavior="gone"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toStartOf="@id/volumeText"
@@ -34,15 +35,16 @@
 
     <TextView
         android:id="@+id/volumeText"
-        android:layout_width="40dp"
+        android:layout_width="wrap_content"
         android:layout_height="40dp"
         android:layout_marginEnd="10dp"
         android:gravity="center"
+        android:minWidth="56dp"
         android:textAppearance="?attr/textAppearanceBodyMedium"
-        android:textSize="20sp"
+        android:textSize="18sp"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintTop_toTopOf="parent"
-        tools:text="100" />
+        tools:text="200%" />
 
 </androidx.constraintlayout.widget.ConstraintLayout>

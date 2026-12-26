@@ -59,11 +59,13 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.github.andreyasadchy.xtra.R
 import com.github.andreyasadchy.xtra.SettingsNavGraphDirections
+import com.github.andreyasadchy.xtra.XtraApp
 import com.github.andreyasadchy.xtra.databinding.ActivitySettingsBinding
 import com.github.andreyasadchy.xtra.databinding.DialogUpdateDownloadBinding
 import com.github.andreyasadchy.xtra.model.ui.SettingsDragListItem
 import com.github.andreyasadchy.xtra.model.ui.SettingsSearchItem
 import com.github.andreyasadchy.xtra.ui.common.IntegrityDialog
+import com.github.andreyasadchy.xtra.ui.download.DownloadCleanupWorker
 import com.github.andreyasadchy.xtra.ui.settings.SettingsViewModel.Companion.SettingsViewModelFactory
 import com.github.andreyasadchy.xtra.util.AppIcons
 import com.github.andreyasadchy.xtra.util.C
@@ -1323,10 +1325,39 @@ class SettingsActivity : AppCompatActivity() {
 
         override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
             setPreferencesFromResource(R.xml.download_preferences, rootKey)
-            findPreference<Preference>("import_app_downloads")?.setOnPreferenceClickListener {
-                viewModel.importDownloads()
+            findPreference<ListPreference>(C.DOWNLOAD_AUTO_DELETE_DAYS)?.setOnPreferenceChangeListener { _, newValue ->
+                val days = newValue.toString().toIntOrNull() ?: 0
+                DownloadCleanupWorker.schedule(requireContext(), days)
                 true
             }
+            findPreference<Preference>("import_app_downloads")?.setOnPreferenceClickListener {
+                viewModel.importDownloads()
+                viewLifecycleOwner.lifecycleScope.launch {
+                    delay(1_000L)
+                    updateDownloadStorageSummary()
+                }
+                true
+            }
+        }
+
+        private fun updateDownloadStorageSummary() {
+            val ctx = context ?: return
+            val pref = findPreference<Preference>("download_storage_summary") ?: return
+            viewLifecycleOwner.lifecycleScope.launch {
+                val repo = (ctx.applicationContext as XtraApp).xtraModule.offlineVideosRepository
+                val summary = PassiveFeatures.computeDownloadStorageSummary(ctx, repo)
+                val freeStr = Formatter.formatFileSize(ctx, summary.freeBytes)
+                pref.summary = when (summary.downloadCount) {
+                    0 -> getString(R.string.download_storage_summary_empty_fmt, freeStr)
+                    1 -> getString(R.string.download_storage_summary_one_fmt, Formatter.formatFileSize(ctx, summary.usedBytes), freeStr)
+                    else -> getString(R.string.download_storage_summary_fmt, summary.downloadCount, Formatter.formatFileSize(ctx, summary.usedBytes), freeStr)
+                }
+            }
+        }
+
+        override fun onResume() {
+            super.onResume()
+            updateDownloadStorageSummary()
         }
 
         override fun onViewCreated(view: View, savedInstanceState: Bundle?) {

@@ -11,6 +11,46 @@
 
     <SwitchPreferenceCompat
         android:defaultValue="true"
+        android:key="player_double_tap_seek"
+        android:summary="@string/player_double_tap_seek_summary"
+        android:title="@string/player_double_tap_seek"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:key="player_hold_fast_speed"
+        android:summary="@string/player_hold_fast_speed_summary"
+        android:title="@string/player_hold_fast_speed"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:key="player_show_chapter_markers"
+        android:summary="@string/player_show_chapter_markers_summary"
+        android:title="@string/player_show_chapter_markers"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:key="player_scrub_preview"
+        android:summary="@string/player_scrub_preview_summary"
+        android:title="@string/player_scrub_preview"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="false"
+        android:key="player_show_stats"
+        android:summary="@string/player_show_stats_summary"
+        android:title="@string/player_show_stats"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="true"
         android:key="player_battery_overlay"
         android:summary="@string/player_battery_overlay_summary"
         android:title="@string/player_battery_overlay"
@@ -171,6 +211,14 @@
         android:defaultValue="true"
         android:key="player_handle_audio_becoming_noisy"
         android:title="@string/handle_audio_becoming_noisy"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:key="player_headset_auto_resume"
+        android:summary="@string/player_headset_auto_resume_summary"
+        android:title="@string/player_headset_auto_resume"
         app:iconSpaceReserved="false"
         app:singleLineTitle="false" />
 

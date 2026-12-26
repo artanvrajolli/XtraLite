@@ -27,8 +27,8 @@ android {
         applicationId = "com.github.artanvrajolli.xtralite"
         minSdk = 24
         targetSdk = 37
-        versionCode = 133
-        versionName = "2.61.1-lite.2"
+        versionCode = 134
+        versionName = "2.61.1-lite.3"
         testInstrumentationRunner = "com.github.andreyasadchy.xtra.util.BrowseHeaderInstrumentation"
     }
 

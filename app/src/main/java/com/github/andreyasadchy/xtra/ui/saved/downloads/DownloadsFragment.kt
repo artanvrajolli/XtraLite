@@ -11,6 +11,7 @@ import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.os.Environment
 import android.os.IBinder
+import android.text.format.Formatter
 import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.View
@@ -34,6 +35,7 @@ import androidx.paging.PagingDataAdapter
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.SimpleItemAnimator
 import com.github.andreyasadchy.xtra.R
+import com.github.andreyasadchy.xtra.XtraApp
 import com.github.andreyasadchy.xtra.databinding.CommonRecyclerViewLayoutBinding
 import com.github.andreyasadchy.xtra.databinding.FragmentDownloadsListItemBinding
 import com.github.andreyasadchy.xtra.databinding.StorageSelectionBinding
@@ -41,15 +43,19 @@ import com.github.andreyasadchy.xtra.model.ui.DownloadProgress
 import com.github.andreyasadchy.xtra.model.ui.OfflineVideo
 import com.github.andreyasadchy.xtra.ui.common.PagedListFragment
 import com.github.andreyasadchy.xtra.ui.common.Scrollable
+import com.github.andreyasadchy.xtra.ui.download.DownloadCleanupWorker
 import com.github.andreyasadchy.xtra.ui.download.StreamDownloadService
 import com.github.andreyasadchy.xtra.ui.download.VideoDownloadService
 import com.github.andreyasadchy.xtra.ui.saved.downloads.DownloadsViewModel.Companion.DownloadsViewModelFactory
 import com.github.andreyasadchy.xtra.util.C
+import com.github.andreyasadchy.xtra.util.PassiveFeatures
 import com.github.andreyasadchy.xtra.util.getAlertDialogBuilder
 import com.github.andreyasadchy.xtra.util.prefs
 import com.google.android.material.card.MaterialCardView
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class DownloadsFragment : PagedListFragment(), Scrollable {
@@ -271,11 +277,21 @@ class DownloadsFragment : PagedListFragment(), Scrollable {
             pagingAdapter.registerAdapterDataObserver(object : RecyclerView.AdapterDataObserver() {
                 override fun onItemRangeInserted(positionStart: Int, itemCount: Int) {
                     pagingAdapter.unregisterAdapterDataObserver(this)
+                    updateStorageSummary()
                     pagingAdapter.registerAdapterDataObserver(object : RecyclerView.AdapterDataObserver() {
                         override fun onItemRangeInserted(positionStart: Int, itemCount: Int) {
                             if (positionStart == 0) {
                                 recyclerView.smoothScrollToPosition(0)
                             }
+                            updateStorageSummary()
+                        }
+
+                        override fun onItemRangeRemoved(positionStart: Int, itemCount: Int) {
+                            updateStorageSummary()
+                        }
+
+                        override fun onChanged() {
+                            updateStorageSummary()
                         }
                     })
                 }
@@ -292,8 +308,30 @@ class DownloadsFragment : PagedListFragment(), Scrollable {
         }
     }
 
+    private fun updateStorageSummary() {
+        val ctx = context ?: return
+        viewLifecycleOwner.lifecycleScope.launch {
+            val repo = (ctx.applicationContext as XtraApp).xtraModule.offlineVideosRepository
+            val summary = PassiveFeatures.computeDownloadStorageSummary(ctx, repo)
+            val b = _binding ?: return@launch
+            val freeStr = Formatter.formatFileSize(ctx, summary.freeBytes)
+            b.headerSummary.text = when (summary.downloadCount) {
+                0 -> getString(R.string.download_storage_summary_empty_fmt, freeStr)
+                1 -> getString(R.string.download_storage_summary_one_fmt, Formatter.formatFileSize(ctx, summary.usedBytes), freeStr)
+                else -> getString(R.string.download_storage_summary_fmt, summary.downloadCount, Formatter.formatFileSize(ctx, summary.usedBytes), freeStr)
+            }
+            b.headerSummary.visibility = View.VISIBLE
+        }
+    }
+
     override fun onStart() {
         super.onStart()
+        viewLifecycleOwner.lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                DownloadCleanupWorker.cleanupExpiredDownloads(requireContext().applicationContext)
+            }
+            updateStorageSummary()
+        }
         viewLifecycleOwner.lifecycleScope.launch {
             val activeDownloads = viewModel.getActiveDownloads()
             if (activeDownloads.isNotEmpty()) {

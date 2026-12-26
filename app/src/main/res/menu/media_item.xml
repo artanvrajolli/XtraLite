@@ -8,6 +8,10 @@
         android:title="@string/add_bookmark"
         android:visible="false" />
     <item
+        android:id="@+id/markWatched"
+        android:title="@string/mark_watched"
+        android:visible="false" />
+    <item
         android:id="@+id/share"
         android:title="@string/share" />
 </menu>

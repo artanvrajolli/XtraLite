@@ -171,6 +171,13 @@
         android:icon="@drawable/baseline_fullscreen_black_24"
         app:singleLineTitle="false" />
 
+    <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:key="player_lock_button"
+        android:title="@string/player_lock_button"
+        android:icon="@drawable/baseline_lock_24"
+        app:singleLineTitle="false" />
+
     <EditTextPreference
         android:defaultValue="10"
         android:key="playerRewindV2"

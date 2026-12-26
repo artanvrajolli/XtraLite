@@ -408,6 +408,10 @@ class ExoPlayerFragment : PlayerFragment() {
         return playbackService?.getSessionDataUsageBytes() ?: 0L
     }
 
+    override fun getPlaybackStatsText(): String {
+        return playbackService?.getPlaybackStatsText() ?: ""
+    }
+
     override fun updateProgress() {
         with(binding.playerControls) {
             if (root.isVisible && !progressBar.isPressed) {

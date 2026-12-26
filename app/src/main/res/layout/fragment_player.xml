@@ -242,6 +242,75 @@
                 android:textSize="12sp"
                 android:visibility="gone" />
 
+            <TextView
+                android:id="@+id/fastSpeedOverlay"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|center_horizontal"
+                android:layout_marginTop="12dp"
+                android:background="@drawable/swipe_overlay_background"
+                android:gravity="center"
+                android:paddingStart="12dp"
+                android:paddingTop="5dp"
+                android:paddingEnd="12dp"
+                android:paddingBottom="5dp"
+                android:textColor="@android:color/white"
+                android:textSize="13sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/doubleTapLeftOverlay"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_vertical|start"
+                android:layout_marginStart="36dp"
+                android:background="@drawable/swipe_overlay_background"
+                android:gravity="center"
+                android:paddingStart="14dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="8dp"
+                android:textColor="@android:color/white"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/doubleTapRightOverlay"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_vertical|end"
+                android:layout_marginEnd="36dp"
+                android:background="@drawable/swipe_overlay_background"
+                android:gravity="center"
+                android:paddingStart="14dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="8dp"
+                android:textColor="@android:color/white"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/statsOverlay"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|start"
+                android:layout_marginStart="12dp"
+                android:layout_marginTop="12dp"
+                android:background="@drawable/swipe_overlay_background"
+                android:fontFamily="monospace"
+                android:lineSpacingExtra="2dp"
+                android:paddingStart="10dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="10dp"
+                android:paddingBottom="6dp"
+                android:textColor="#E6FFFFFF"
+                android:textSize="10sp"
+                android:visibility="gone" />
+
             <View
                 android:id="@+id/dragView"
                 android:layout_width="match_parent"
@@ -280,6 +349,42 @@
                     android:layout_marginStart="6dp"
                     android:textColor="@android:color/white"
                     android:textSize="12sp" />
+
+            </LinearLayout>
+
+            <!-- screen unlock pill, above dragView so it remains clickable while touch-locked -->
+            <LinearLayout
+                android:id="@+id/unlockOverlay"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom|center_horizontal"
+                android:layout_marginBottom="20dp"
+                android:background="@drawable/swipe_overlay_background"
+                android:clickable="true"
+                android:contentDescription="@string/screen_locked_tap_unlock"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="14dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="16dp"
+                android:paddingBottom="8dp"
+                android:visibility="gone">
+
+                <ImageView
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/baseline_lock_open_24"
+                    app:tint="@android:color/white" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:text="@string/screen_locked_tap_unlock"
+                    android:textColor="@android:color/white"
+                    android:textSize="13sp" />
 
             </LinearLayout>
 
@@ -359,6 +464,18 @@
                         android:layout_height="wrap_content"
                         android:layout_marginStart="8dp"
                         android:text="@string/watch_live" />
+
+                    <ImageButton
+                        android:id="@+id/channelPanelLiveDismiss"
+                        android:layout_width="36dp"
+                        android:layout_height="36dp"
+                        android:layout_marginStart="4dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="@string/dismiss"
+                        android:padding="6dp"
+                        android:scaleType="centerInside"
+                        android:src="@drawable/baseline_close_black_36"
+                        app:tint="?android:attr/textColorSecondary" />
 
                 </LinearLayout>
 

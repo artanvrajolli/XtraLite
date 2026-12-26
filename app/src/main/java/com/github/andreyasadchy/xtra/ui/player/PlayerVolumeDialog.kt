@@ -41,7 +41,7 @@ class PlayerVolumeDialog : BottomSheetDialogFragment() {
         behavior.skipCollapsed = true
         behavior.state = BottomSheetBehavior.STATE_EXPANDED
         with(binding) {
-            val volume = (requireArguments().getFloat(VOLUME, 1f) * 100)
+            val volume = (requireArguments().getFloat(VOLUME, 1f) * 100f).coerceIn(0f, 200f)
             setVolume(volume)
             volumeBar.value = volume
             volumeBar.addOnChangeListener { _, value, _ ->
@@ -60,7 +60,7 @@ class PlayerVolumeDialog : BottomSheetDialogFragment() {
 
     private fun setVolume(volume: Float) {
         with(binding) {
-            volumeText.text = volume.toInt().toString()
+            volumeText.text = "${volume.toInt()}%"
             if (volume == 0f) {
                 volumeMute.setImageResource(R.drawable.baseline_volume_off_black_24)
                 volumeMute.setOnClickListener {

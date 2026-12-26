@@ -73,6 +73,15 @@ class PlayerSettingsDialog : BottomSheetDialogFragment() {
                 requireContext().prefs().edit { putBoolean(C.PLAYER_NIGHT_DIM, isChecked) }
                 (parentFragment as? PlayerFragment)?.applyNightDim()
             }
+            menuStats.isChecked = requireContext().prefs().getBoolean(C.PLAYER_SHOW_STATS, false)
+            menuStats.setOnCheckedChangeListener { _, isChecked ->
+                requireContext().prefs().edit { putBoolean(C.PLAYER_SHOW_STATS, isChecked) }
+                (parentFragment as? PlayerFragment)?.updateStatsOverlay()
+            }
+            menuScreenLock.setOnClickListener {
+                (parentFragment as? PlayerFragment)?.lockScreen()
+                dismiss()
+            }
             if (type != BasePlaybackService.OFFLINE_VIDEO && requireContext().prefs().getBoolean(C.PLAYER_SHOW_DATA_USAGE, true)) {
                 val bytes = (parentFragment as? PlayerFragment)?.getSessionDataUsageBytes() ?: 0L
                 if (bytes > 0L) {

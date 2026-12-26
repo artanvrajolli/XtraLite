@@ -751,6 +751,10 @@ class PlayerRepository(
         videoPositions.insert(position)
     }
 
+    suspend fun deleteVideoPosition(id: Long) = withContext(Dispatchers.IO) {
+        videoPositions.deleteById(id)
+    }
+
     suspend fun deleteVideoPositions() = withContext(Dispatchers.IO) {
         videoPositions.deleteAll()
     }

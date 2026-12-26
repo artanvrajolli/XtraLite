@@ -76,6 +76,7 @@ import com.github.andreyasadchy.xtra.model.ui.Video
 import com.github.andreyasadchy.xtra.ui.channel.ChannelPagerFragmentDirections
 import com.github.andreyasadchy.xtra.ui.common.IntegrityDialog
 import com.github.andreyasadchy.xtra.ui.common.Scrollable
+import com.github.andreyasadchy.xtra.ui.download.DownloadCleanupWorker
 import com.github.andreyasadchy.xtra.ui.download.StreamDownloadService
 import com.github.andreyasadchy.xtra.ui.download.VideoDownloadService
 import com.github.andreyasadchy.xtra.ui.game.GameMediaFragmentDirections
@@ -133,6 +134,19 @@ class MainActivity : AppCompatActivity() {
         const val INTENT_OPEN_PLAYER = "com.github.andreyasadchy.xtra.OPEN_PLAYER"
         const val INTENT_START_AUDIO_ONLY = "com.github.andreyasadchy.xtra.START_AUDIO_ONLY"
         const val INTENT_PLAY_PAUSE_PLAYER = "com.github.andreyasadchy.xtra.PLAY_PAUSE_PLAYER"
+        const val INTENT_WIDGET_STREAM = "com.github.andreyasadchy.xtra.WIDGET_STREAM"
+
+        const val EXTRA_WIDGET_STREAM_ID = "widget_stream_id"
+        const val EXTRA_WIDGET_CHANNEL_ID = "widget_channel_id"
+        const val EXTRA_WIDGET_CHANNEL_LOGIN = "widget_channel_login"
+        const val EXTRA_WIDGET_CHANNEL_NAME = "widget_channel_name"
+        const val EXTRA_WIDGET_CHANNEL_IMAGE = "widget_channel_image"
+        const val EXTRA_WIDGET_GAME_ID = "widget_game_id"
+        const val EXTRA_WIDGET_GAME_SLUG = "widget_game_slug"
+        const val EXTRA_WIDGET_GAME_NAME = "widget_game_name"
+        const val EXTRA_WIDGET_TITLE = "widget_title"
+        const val EXTRA_WIDGET_CREATED_AT = "widget_created_at"
+        const val EXTRA_WIDGET_VIEWER_COUNT = "widget_viewer_count"
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -161,16 +175,11 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         prefs = prefs()
         migrateSettings()
+        DownloadCleanupWorker.schedule(applicationContext)
         val maxDownloadDays = prefs.getString(C.DOWNLOAD_AUTO_DELETE_DAYS, "0")?.toIntOrNull() ?: 0
         if (maxDownloadDays > 0) {
             lifecycleScope.launch(Dispatchers.IO) {
-                val repo = (application as XtraApp).xtraModule.offlineVideosRepository
-                val now = System.currentTimeMillis()
-                repo.getDownloadedList().forEach { video ->
-                    if (PassiveFeatures.isDownloadExpired(video.downloadDate, maxDownloadDays, now)) {
-                        PassiveFeatures.deleteOfflineVideo(applicationContext, repo, video, keepFiles = false)
-                    }
-                }
+                DownloadCleanupWorker.cleanupExpiredDownloads(applicationContext)
             }
         }
         if (tokenPrefs().getLong(C.UPDATE_LAST_CHECKED, 0) <= 0L) {
@@ -1011,6 +1020,27 @@ class MainActivity : AppCompatActivity() {
                     if (prefs.getString(C.PLAYER, C.EXOPLAYER) != C.MEDIA_PLAYER) {
                         viewModel.getPlaybackStates()
                     }
+                }
+            }
+            INTENT_WIDGET_STREAM -> {
+                val channelLogin = intent.getStringExtra(EXTRA_WIDGET_CHANNEL_LOGIN)
+                val channelId = intent.getStringExtra(EXTRA_WIDGET_CHANNEL_ID)
+                if (!channelLogin.isNullOrBlank() || !channelId.isNullOrBlank()) {
+                    startStream(
+                        Stream(
+                            id = intent.getStringExtra(EXTRA_WIDGET_STREAM_ID),
+                            channelId = channelId,
+                            channelLogin = channelLogin,
+                            channelName = intent.getStringExtra(EXTRA_WIDGET_CHANNEL_NAME),
+                            channelImageURL = intent.getStringExtra(EXTRA_WIDGET_CHANNEL_IMAGE),
+                            gameId = intent.getStringExtra(EXTRA_WIDGET_GAME_ID),
+                            gameSlug = intent.getStringExtra(EXTRA_WIDGET_GAME_SLUG),
+                            gameName = intent.getStringExtra(EXTRA_WIDGET_GAME_NAME),
+                            title = intent.getStringExtra(EXTRA_WIDGET_TITLE),
+                            createdAt = intent.getStringExtra(EXTRA_WIDGET_CREATED_AT),
+                            viewerCount = intent.getIntExtra(EXTRA_WIDGET_VIEWER_COUNT, -1).takeIf { it >= 0 },
+                        )
+                    )
                 }
             }
         }

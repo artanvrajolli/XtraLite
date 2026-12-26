@@ -172,6 +172,7 @@ class PlayerViewModel(
     /** The channel's live stream while a video or clip of it plays, or null when the channel is offline. */
     val channelLiveStream = MutableStateFlow<Stream?>(null)
     private var channelLiveKey: String? = null
+    var dismissedLiveChannelKey: String? = null
 
     /** Checks every 5 minutes whether the channel is live, for as long as the caller keeps this running. */
     suspend fun pollChannelLiveStream(channelId: String?, channelLogin: String?, networkLibrary: String?, helixHeaders: Map<String, String>, gqlHeaders: Map<String, String>, enableIntegrity: Boolean) {

@@ -71,6 +71,7 @@ import coil3.request.target
 import coil3.request.transformations
 import coil3.transform.CircleCropTransformation
 import com.github.andreyasadchy.xtra.R
+import com.github.andreyasadchy.xtra.XtraApp
 import com.github.andreyasadchy.xtra.databinding.FragmentPlayerBinding
 import com.github.andreyasadchy.xtra.model.VideoQuality
 import com.github.andreyasadchy.xtra.model.ui.Stream
@@ -88,6 +89,7 @@ import com.github.andreyasadchy.xtra.ui.player.PlayerViewModel.Companion.PlayerV
 import com.github.andreyasadchy.xtra.util.C
 import com.github.andreyasadchy.xtra.util.CastManager
 import com.github.andreyasadchy.xtra.util.PassiveFeatures
+import com.github.andreyasadchy.xtra.util.StoryboardManager
 import com.github.andreyasadchy.xtra.util.TwitchApiHelper
 import com.github.andreyasadchy.xtra.util.getAlertDialogBuilder
 import com.github.andreyasadchy.xtra.util.prefs
@@ -161,6 +163,22 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     private var currentStreamStatus = BasePlaybackService.StreamStatus.NORMAL
     private var currentAdAudioMode: String? = null
     private var secondaryBackgroundColor: Int? = null
+    private var isTouchLocked = false
+    private val hideUnlockOverlay = Runnable { _binding?.unlockOverlay?.visibility = View.GONE }
+    private var isHoldingFastSpeed = false
+    private var holdOriginalSpeed = 1f
+    private var doubleTapAccumSeconds = 0
+    private var doubleTapDirection = 0
+    private val hideDoubleTapOverlay = Runnable {
+        doubleTapAccumSeconds = 0
+        doubleTapDirection = 0
+        _binding?.doubleTapLeftOverlay?.visibility = View.GONE
+        _binding?.doubleTapRightOverlay?.visibility = View.GONE
+    }
+    private val storyboardManager = StoryboardManager()
+    private var scrubPreviewJob: Job? = null
+    private var lastScrubPreviewPositionMs = -1L
+    private var statsJob: Job? = null
 
     private var castContext: CastContext? = null
     private val castSessionListener = object : SessionManagerListener<CastSession> {
@@ -183,6 +201,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
     private val backPressedCallback = object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
+            if (isTouchLocked) {
+                showUnlockOverlay()
+                return
+            }
             minimize()
         }
     }
@@ -204,6 +226,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     open fun changeVolume(volume: Float) {}
     open fun setSleepTimerFadeScale(scale: Float) {}
     open fun getSessionDataUsageBytes(): Long = 0L
+    open fun getPlaybackStatsText(): String = ""
     open fun updateProgress() {}
     open fun restartPlayer() {}
     open fun toggleAudioCompressor() {}
@@ -248,6 +271,9 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             sleepTimerOverlay.setOnClickListener {
                 hideSleepTimerOverlay.run()
                 showSleepTimerDialog()
+            }
+            unlockOverlay.setOnClickListener {
+                unlockScreen()
             }
             if (savedInstanceState == null) {
                 startSavedSleepTimer()
@@ -348,19 +374,59 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             val longPressTimeout = ViewConfiguration.getLongPressTimeout()
             val moveFreely = requireContext().prefs().getBoolean(C.PLAYER_MOVE_FREELY, false)
             val swipeControls = requireContext().prefs().getBoolean(C.PLAYER_SWIPE_CONTROLS, true)
+            fun handleSingleTap() {
+                if (playerControls.root.isVisible) {
+                    // like YouTube: with the controls showing, tapping the video (not a button) plays or pauses
+                    playPause()
+                    showController(force = true)
+                } else {
+                    showController()
+                    updateProgress()
+                }
+            }
+
             val controllerTapDetector = GestureDetector(
                 requireContext(),
                 object : GestureDetector.SimpleOnGestureListener() {
+                    override fun onDown(e: MotionEvent): Boolean = true
+
                     override fun onSingleTapUp(e: MotionEvent): Boolean {
-                        if (playerControls.root.isVisible) {
-                            // like YouTube: with the controls showing, tapping the video (not a button) plays or pauses
-                            playPause()
-                            showController(force = true)
-                        } else {
-                            showController()
-                            updateProgress()
+                        if (isTouchLocked) return true
+                        if (!canDoubleTapSeek()) {
+                            handleSingleTap()
+                            return true
+                        }
+                        return false
+                    }
+
+                    override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                        if (isTouchLocked || !canDoubleTapSeek()) return false
+                        handleSingleTap()
+                        return true
+                    }
+
+                    override fun onDoubleTap(e: MotionEvent): Boolean {
+                        if (!canDoubleTapSeek()) return false
+                        val width = playerLayout.width.takeIf { it > 0 }?.toFloat() ?: return false
+                        when {
+                            e.x < width * 0.4f -> performDoubleTapSeek(forward = false)
+                            e.x > width * 0.6f -> performDoubleTapSeek(forward = true)
+                            else -> {
+                                playPause()
+                                if (playerControls.root.isVisible) {
+                                    showController(force = true)
+                                }
+                            }
                         }
                         return true
+                    }
+
+                    override fun onLongPress(e: MotionEvent) {
+                        if (!canHoldFastSpeed()) return
+                        if (swipeMode != SWIPE_NONE || playerControls.progressBar.isPressed || abs(slidingLayout.translationY) > touchSlop) {
+                            return
+                        }
+                        startHoldFastSpeed()
                     }
                 }
             )
@@ -396,6 +462,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             }
 
             fun upAction(event: MotionEvent) {
+                if (isHoldingFastSpeed) {
+                    endHoldFastSpeed()
+                    return
+                }
                 if (isMaximized) {
                     if (playerControls.progressBar.isPressed) {
                         playerControls.root.dispatchTouchEvent(event)
@@ -510,6 +580,12 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
             dragView.setOnTouchListener { _, event ->
                 if (!isAnimating) {
+                    if (isTouchLocked) {
+                        if (event.actionMasked == MotionEvent.ACTION_UP) {
+                            showUnlockOverlay()
+                        }
+                        return@setOnTouchListener true
+                    }
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
                             activePointerId = event.getPointerId(0)
@@ -540,6 +616,9 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                             }
                         }
                         MotionEvent.ACTION_MOVE -> {
+                            if (isHoldingFastSpeed) {
+                                return@setOnTouchListener true
+                            }
                             // fullscreen: left third = brightness, right third = volume, middle keeps drag to minimize
                             val sideZone = swipeControls && isMaximized && !isPortrait && !statusBarSwipe && !playerControls.progressBar.isPressed &&
                                     (swipeStartX < playerLayout.width / 3f || swipeStartX > playerLayout.width * 2 / 3f)
@@ -550,16 +629,30 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                                     if (abs(dy) > touchSlop && abs(dy) > abs(dx)) {
                                         startSwipe(if (swipeStartX < playerLayout.width / 2f) SWIPE_BRIGHTNESS else SWIPE_VOLUME, event.y)
                                         // the touch is a swipe now, not a tap on the controls
-                                        playerControls.root.dispatchTouchEvent(MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL })
+                                        val cancelEvent = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                                        if (playerControls.root.isVisible) {
+                                            playerControls.root.dispatchTouchEvent(cancelEvent)
+                                        } else {
+                                            controllerTapDetector.onTouchEvent(cancelEvent)
+                                        }
+                                        cancelEvent.recycle()
                                     } else {
-                                        playerControls.root.dispatchTouchEvent(event)
+                                        if (playerControls.root.isVisible) {
+                                            playerControls.root.dispatchTouchEvent(event)
+                                        } else {
+                                            controllerTapDetector.onTouchEvent(event)
+                                        }
                                     }
                                 }
                                 if (swipeMode != SWIPE_NONE) {
                                     updateSwipe(event.y)
                                 }
                             } else if (isMaximized) {
-                                playerControls.root.dispatchTouchEvent(event)
+                                if (playerControls.root.isVisible) {
+                                    playerControls.root.dispatchTouchEvent(event)
+                                } else {
+                                    controllerTapDetector.onTouchEvent(event)
+                                }
                                 if (!playerControls.progressBar.isPressed && !statusBarSwipe && activePointerId != -1) {
                                     val pointerIndex = event.findPointerIndex(activePointerId)
                                     if (pointerIndex != -1) {
@@ -639,7 +732,9 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                             }
                         }
                         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                            if (swipeMode != SWIPE_NONE) {
+                            if (isHoldingFastSpeed) {
+                                endHoldFastSpeed()
+                            } else if (swipeMode != SWIPE_NONE) {
                                 swipeMode = SWIPE_NONE
                                 binding.swipeOverlay.removeCallbacks(hideSwipeOverlay)
                                 binding.swipeOverlay.postDelayed(hideSwipeOverlay, 600)
@@ -674,15 +769,21 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                         override fun onScrubStart(timeBar: TimeBar, position: Long) {
                             binding.playerControls.position.text = DateUtils.formatElapsedTime(position / 1000)
                             binding.playerControls.root.removeCallbacks(controllerHideAction)
+                            lastScrubPreviewPositionMs = -1L
+                            updateScrubPreview(position)
                         }
 
                         override fun onScrubMove(timeBar: TimeBar, position: Long) {
                             binding.playerControls.position.text = DateUtils.formatElapsedTime(position / 1000)
                             val dur = getTotalDuration() ?: (playbackService?.durationSeconds?.times(1000L) ?: 0L)
                             updateVodTimeAndDataUsage(position, dur)
+                            updateScrubPreview(position)
                         }
 
                         override fun onScrubStop(timeBar: TimeBar, position: Long, canceled: Boolean) {
+                            scrubPreviewJob?.cancel()
+                            scrubPreviewJob = null
+                            binding.playerControls.scrubPreviewContainer.visibility = View.GONE
                             if (!canceled) {
                                 seek(position)
                             } else {
@@ -737,13 +838,25 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                     }
                     BasePlaybackService.VIDEO -> {
                         val videoId = playbackService?.videoId
-                        if (!videoId.isNullOrBlank() && (requireContext().prefs().getBoolean(C.PLAYER_GAMES_BUTTON, true) || requireContext().prefs().getBoolean(C.PLAYER_MENU_GAMES, false))) {
+                        val wantsChapters = requireContext().prefs().getBoolean(C.PLAYER_GAMES_BUTTON, true) ||
+                            requireContext().prefs().getBoolean(C.PLAYER_MENU_GAMES, false) ||
+                            requireContext().prefs().getBoolean(C.PLAYER_SHOW_CHAPTER_MARKERS, true)
+                        if (!videoId.isNullOrBlank() && wantsChapters) {
                             viewModel.loadGamesList(
                                 videoId,
                                 requireContext().prefs().getString(C.NETWORK_LIBRARY, C.OKHTTP),
                                 TwitchApiHelper.getGQLHeaders(requireContext()),
                                 requireContext().prefs().getBoolean(C.ENABLE_INTEGRITY, false),
                             )
+                        }
+                        if (requireContext().prefs().getBoolean(C.PLAYER_SCRUB_PREVIEW, true)) {
+                            val previewUrl = playbackService?.videoAnimatedPreviewURL
+                            if (!previewUrl.isNullOrBlank()) {
+                                viewLifecycleOwner.lifecycleScope.launch {
+                                    val okHttp = (requireContext().applicationContext as XtraApp).xtraModule.okHttpClient.value
+                                    storyboardManager.load(previewUrl, okHttp)
+                                }
+                            }
                         }
                     }
                 }
@@ -847,6 +960,12 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                     audioCompressor.setOnClickListener {
                         showController(force = true)
                         toggleAudioCompressor()
+                    }
+                }
+                if (requireContext().prefs().getBoolean(C.PLAYER_LOCK_BUTTON, true)) {
+                    screenLock.visibility = View.VISIBLE
+                    screenLock.setOnClickListener {
+                        lockScreen()
                     }
                 }
                 if (requireContext().prefs().getBoolean(C.PLAYER_MENU, true)) {
@@ -964,7 +1083,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                             }
                         }
                     }
-                    if (!playbackService?.videoId.isNullOrBlank() && (requireContext().prefs().getBoolean(C.PLAYER_GAMES_BUTTON, true) || requireContext().prefs().getBoolean(C.PLAYER_MENU_GAMES, false))) {
+                    val wantsChapters = requireContext().prefs().getBoolean(C.PLAYER_GAMES_BUTTON, true) ||
+                        requireContext().prefs().getBoolean(C.PLAYER_MENU_GAMES, false) ||
+                        requireContext().prefs().getBoolean(C.PLAYER_SHOW_CHAPTER_MARKERS, true)
+                    if (!playbackService?.videoId.isNullOrBlank() && wantsChapters) {
                         viewLifecycleOwner.lifecycleScope.launch {
                             repeatOnLifecycle(Lifecycle.State.STARTED) {
                                 viewModel.gamesList.collectLatest { list ->
@@ -976,12 +1098,30 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                                                 showVodGames()
                                             }
                                         }
+                                        if (requireContext().prefs().getBoolean(C.PLAYER_SHOW_CHAPTER_MARKERS, true)) {
+                                            val markerTimes = list.mapNotNull { it.vodPosition?.toLong() }
+                                                .filter { it > 0L }
+                                                .distinct()
+                                                .sorted()
+                                                .toLongArray()
+                                            if (markerTimes.isNotEmpty()) {
+                                                progressBar.setAdGroupTimesMs(markerTimes, BooleanArray(markerTimes.size), markerTimes.size)
+                                            } else {
+                                                progressBar.setAdGroupTimesMs(null, null, 0)
+                                            }
+                                        } else {
+                                            progressBar.setAdGroupTimesMs(null, null, 0)
+                                        }
                                         (childFragmentManager.findFragmentByTag("closeOnPip") as? PlayerSettingsDialog?)?.setVodGames()
+                                    } else {
+                                        progressBar.setAdGroupTimesMs(null, null, 0)
                                     }
                                 }
                             }
                         }
                     }
+                } else {
+                    progressBar.setAdGroupTimesMs(null, null, 0)
                 }
                 if (playbackService?.type == BasePlaybackService.CLIP) {
                     val videoId = playbackService?.videoId
@@ -1256,12 +1396,17 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     /** The "Live" row at the top of the channel panel: the streamer is live while you watch one of their videos or clips. */
     private fun showChannelLive(stream: Stream?, channelId: String?, channelLogin: String?, channelName: String?, channelImage: String?) {
         val binding = _binding ?: return
+        val dismissKey = channelId?.takeIf { it.isNotBlank() } ?: channelLogin
         with(binding) {
-            if (stream == null) {
+            if (stream == null || (dismissKey != null && viewModel.dismissedLiveChannelKey == dismissKey)) {
                 channelPanelLive.visibility = View.GONE
                 return
             }
             channelPanelLive.visibility = View.VISIBLE
+            channelPanelLiveDismiss.setOnClickListener {
+                viewModel.dismissedLiveChannelKey = dismissKey
+                channelPanelLive.visibility = View.GONE
+            }
             channelPanelLiveTitle.text = stream.title?.trim()?.takeIf { it.isNotBlank() }
                 ?: stream.channelName ?: channelName ?: channelLogin
             val viewers = stream.viewerCount?.let {
@@ -1505,6 +1650,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         }
         updateBatteryOverlaySchedule()
         updateFullscreenClockVisibility()
+        updateStatsOverlay()
         updateStatusPill()
         applyOledBars()
         applyNightDim()
@@ -1606,15 +1752,22 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         with(b.playerControls) {
             if (!isStream && duration > 0L) {
                 val mode = prefs.getString(C.PLAYER_VOD_TIME_MODE, "both") ?: "both"
-                if (mode != "off") {
+                val timePart = if (mode != "off") {
                     val remainingMs = PassiveFeatures.remainingDurationMs(currentPosition, duration, getCurrentSpeed() ?: 1f)
                     val remainingStr = DateUtils.formatElapsedTime(remainingMs / 1000L)
                     val finishStr = DateFormat.getTimeFormat(ctx).format(Date(System.currentTimeMillis() + remainingMs))
-                    vodTimeInfo.text = when (mode) {
+                    when (mode) {
                         "remaining" -> getString(R.string.vod_time_remaining_fmt, remainingStr)
                         "finish" -> getString(R.string.vod_time_finish_fmt, finishStr)
                         else -> getString(R.string.vod_time_both_fmt, remainingStr, finishStr)
                     }
+                } else null
+                val chapterPart = if (playbackService?.type == BasePlaybackService.VIDEO && prefs.getBoolean(C.PLAYER_SHOW_CHAPTER_MARKERS, true)) {
+                    PassiveFeatures.findChapterAtPosition(viewModel.gamesList.value, currentPosition)?.name?.takeIf { it.isNotBlank() }
+                } else null
+                val combined = listOfNotNull(chapterPart, timePart).joinToString(" · ")
+                if (combined.isNotEmpty()) {
+                    vodTimeInfo.text = combined
                     vodTimeInfo.visibility = View.VISIBLE
                 } else {
                     vodTimeInfo.visibility = View.GONE
@@ -1633,6 +1786,191 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 }
             } else {
                 dataUsageInfo.visibility = View.GONE
+            }
+        }
+    }
+
+    fun lockScreen() {
+        val b = _binding ?: return
+        if (!isMaximized) return
+        if (isHoldingFastSpeed) endHoldFastSpeed()
+        isTouchLocked = true
+        hideController(force = true)
+        showUnlockOverlay()
+    }
+
+    private fun unlockScreen() {
+        val b = _binding ?: return
+        if (!isTouchLocked) return
+        isTouchLocked = false
+        b.unlockOverlay.removeCallbacks(hideUnlockOverlay)
+        b.unlockOverlay.visibility = View.GONE
+        showController(force = true)
+        updateProgress()
+    }
+
+    private fun showUnlockOverlay() {
+        val b = _binding ?: return
+        b.unlockOverlay.visibility = View.VISIBLE
+        b.unlockOverlay.removeCallbacks(hideUnlockOverlay)
+        b.unlockOverlay.postDelayed(hideUnlockOverlay, 3_000L)
+    }
+
+    private fun canDoubleTapSeek(): Boolean {
+        val ctx = context ?: return false
+        return playbackService?.type != BasePlaybackService.STREAM &&
+            isMaximized &&
+            !isTouchLocked &&
+            ctx.prefs().getBoolean(C.PLAYER_DOUBLE_TAP_SEEK, true)
+    }
+
+    private fun canHoldFastSpeed(): Boolean {
+        val ctx = context ?: return false
+        return playbackService?.type != BasePlaybackService.STREAM &&
+            isMaximized &&
+            !isTouchLocked &&
+            ctx.prefs().getBoolean(C.PLAYER_HOLD_FAST_SPEED, true)
+    }
+
+    private fun performDoubleTapSeek(forward: Boolean) {
+        val b = _binding ?: return
+        val ctx = context ?: return
+        val step = if (forward) {
+            fastForward()
+            ctx.prefs().getString(C.PLAYER_FORWARD, "10")?.toIntOrNull() ?: 10
+        } else {
+            rewind()
+            ctx.prefs().getString(C.PLAYER_REWIND, "10")?.toIntOrNull() ?: 10
+        }
+        val dir = if (forward) 1 else -1
+        doubleTapAccumSeconds = if (doubleTapDirection == dir) doubleTapAccumSeconds + step else step
+        doubleTapDirection = dir
+        b.doubleTapLeftOverlay.removeCallbacks(hideDoubleTapOverlay)
+        if (forward) {
+            b.doubleTapLeftOverlay.visibility = View.GONE
+            b.doubleTapRightOverlay.text = getString(R.string.double_tap_forward_fmt, doubleTapAccumSeconds)
+            b.doubleTapRightOverlay.visibility = View.VISIBLE
+        } else {
+            b.doubleTapRightOverlay.visibility = View.GONE
+            b.doubleTapLeftOverlay.text = getString(R.string.double_tap_rewind_fmt, doubleTapAccumSeconds)
+            b.doubleTapLeftOverlay.visibility = View.VISIBLE
+        }
+        b.doubleTapLeftOverlay.postDelayed(hideDoubleTapOverlay, 1_100L)
+        if (b.playerControls.root.isVisible) {
+            updateProgress()
+            showController(force = true)
+        }
+    }
+
+    private fun startHoldFastSpeed() {
+        val b = _binding ?: return
+        if (isHoldingFastSpeed) return
+        val current = getCurrentSpeed() ?: 1f
+        holdOriginalSpeed = current
+        val fastSpeed = if (current >= 2f) (current * 1.5f).coerceAtMost(4f) else 2f
+        isHoldingFastSpeed = true
+        setPlaybackSpeed(fastSpeed)
+        val formatted = if (fastSpeed % 1f == 0f) fastSpeed.toInt().toString() else "%.1f".format(fastSpeed)
+        b.fastSpeedOverlay.text = getString(R.string.fast_speed_pill, formatted)
+        b.fastSpeedOverlay.visibility = View.VISIBLE
+        b.batteryOverlay.visibility = View.GONE
+        if (b.playerControls.root.isVisible) {
+            hideController(force = true)
+        }
+    }
+
+    private fun endHoldFastSpeed() {
+        if (!isHoldingFastSpeed) return
+        isHoldingFastSpeed = false
+        setPlaybackSpeed(holdOriginalSpeed)
+        _binding?.fastSpeedOverlay?.visibility = View.GONE
+    }
+
+    private fun updateScrubPreview(position: Long) {
+        val b = _binding ?: return
+        val ctx = context ?: return
+        val prefs = ctx.prefs()
+        val showChapters = prefs.getBoolean(C.PLAYER_SHOW_CHAPTER_MARKERS, true)
+        val showThumb = prefs.getBoolean(C.PLAYER_SCRUB_PREVIEW, true) &&
+            playbackService?.type == BasePlaybackService.VIDEO &&
+            !playbackService?.videoAnimatedPreviewURL.isNullOrBlank()
+        val dur = getTotalDuration()?.takeIf { it > 0L }
+            ?: (playbackService?.durationSeconds?.times(1000L) ?: 0L)
+        val chapterName = if (showChapters && playbackService?.type == BasePlaybackService.VIDEO) {
+            PassiveFeatures.findChapterAtPosition(viewModel.gamesList.value, position)?.name?.takeIf { it.isNotBlank() }
+        } else null
+
+        if (!showThumb && chapterName == null) {
+            b.playerControls.scrubPreviewContainer.visibility = View.GONE
+            return
+        }
+
+        with(b.playerControls) {
+            scrubPreviewContainer.visibility = View.VISIBLE
+            scrubPreviewTime.text = DateUtils.formatElapsedTime(position / 1000L)
+            if (chapterName != null) {
+                scrubPreviewChapter.text = chapterName
+                scrubPreviewChapter.visibility = View.VISIBLE
+            } else {
+                scrubPreviewChapter.visibility = View.GONE
+            }
+            if (!showThumb) {
+                scrubPreviewImage.visibility = View.GONE
+            }
+
+            val rootWidth = root.width
+            val barWidth = progressBar.width
+            if (rootWidth > 0 && barWidth > 0 && dur > 0L) {
+                val fraction = (position.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                val barLeft = bottomLayout.left + progressBar.left
+                val targetCenter = barLeft + fraction * barWidth
+                val cardWidth = scrubPreviewContainer.width.takeIf { it > 0 }
+                    ?: TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 168f, resources.displayMetrics).toInt()
+                val margin = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 8f, resources.displayMetrics)
+                val maxX = (rootWidth - cardWidth - margin).coerceAtLeast(margin)
+                scrubPreviewContainer.translationX = (targetCenter - cardWidth / 2f).coerceIn(margin, maxX)
+            }
+
+            if (showThumb && abs(position - lastScrubPreviewPositionMs) >= 1_000L) {
+                lastScrubPreviewPositionMs = position
+                val previewUrl = playbackService?.videoAnimatedPreviewURL
+                scrubPreviewJob?.cancel()
+                scrubPreviewJob = viewLifecycleOwner.lifecycleScope.launch {
+                    val okHttp = (ctx.applicationContext as XtraApp).xtraModule.okHttpClient.value
+                    storyboardManager.load(previewUrl, okHttp)
+                    val bitmap = storyboardManager.getFrame(position, dur, okHttp)
+                    if (view != null && b.playerControls.scrubPreviewContainer.isVisible && bitmap != null) {
+                        scrubPreviewImage.setImageBitmap(bitmap)
+                        scrubPreviewImage.visibility = View.VISIBLE
+                    }
+                }
+            }
+        }
+    }
+
+    fun updateStatsOverlay() {
+        statsJob?.cancel()
+        statsJob = null
+        val b = _binding ?: return
+        val ctx = context ?: return
+        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity?.isInPictureInPictureMode == true
+        val shouldShow = isResumed && isMaximized && !inPip &&
+            ctx.prefs().getBoolean(C.PLAYER_SHOW_STATS, false) &&
+            !b.playerControls.root.isVisible
+        if (!shouldShow) {
+            b.statsOverlay.visibility = View.GONE
+            return
+        }
+        statsJob = viewLifecycleOwner.lifecycleScope.launch {
+            while (true) {
+                val text = getPlaybackStatsText()
+                if (text.isNotBlank()) {
+                    b.statsOverlay.text = text
+                    b.statsOverlay.visibility = View.VISIBLE
+                } else {
+                    b.statsOverlay.visibility = View.GONE
+                }
+                delay(1_000L)
             }
         }
     }
@@ -2219,6 +2557,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                                     if (view != null) {
                                         binding.playerControls.root.visibility = View.VISIBLE
                                         updateFullscreenClockVisibility()
+                                        updateStatsOverlay()
                                         val pos = getCurrentPosition() ?: 0L
                                         val dur = getTotalDuration() ?: (playbackService?.durationSeconds?.times(1000L) ?: 0L)
                                         updateVodTimeAndDataUsage(pos, dur)
@@ -2250,6 +2589,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 binding.playerControls.root.alpha = 1f
                 binding.playerControls.root.visibility = View.VISIBLE
                 updateFullscreenClockVisibility()
+                updateStatsOverlay()
                 val pos = getCurrentPosition() ?: 0L
                 val dur = getTotalDuration() ?: (playbackService?.durationSeconds?.times(1000L) ?: 0L)
                 updateVodTimeAndDataUsage(pos, dur)
@@ -2277,6 +2617,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                             if (view != null) {
                                 binding.playerControls.root.visibility = View.GONE
                                 updateFullscreenClockVisibility()
+                                updateStatsOverlay()
                             }
                         }
                     }
@@ -2289,6 +2630,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 binding.playerControls.root.alpha = 0f
                 binding.playerControls.root.visibility = View.GONE
                 updateFullscreenClockVisibility()
+                updateStatsOverlay()
             }
         }
     }
@@ -2437,6 +2779,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         }
         updateBatteryOverlaySchedule()
         updateFullscreenClockVisibility()
+        updateStatsOverlay()
         updateOrientationListenerState()
         updateStatusPill()
         applyOledBars()
@@ -2444,7 +2787,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     override fun onPause() {
+        endHoldFastSpeed()
         stopBatteryOverlay()
+        statsJob?.cancel()
+        statsJob = null
         orientationListener?.disable()
         pendingSensorLandscape = null
         super.onPause()
@@ -2506,12 +2852,17 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             }
         }
         if (isInPictureInPictureMode) {
+            endHoldFastSpeed()
+            isTouchLocked = false
+            binding.unlockOverlay.removeCallbacks(hideUnlockOverlay)
+            binding.unlockOverlay.visibility = View.GONE
             stopBatteryOverlay()
             hideSleepTimerOverlay.run()
         } else {
             updateBatteryOverlaySchedule()
         }
         updateFullscreenClockVisibility()
+        updateStatsOverlay()
         updateOrientationListenerState()
         updateStatusPill()
         applyNightDim()
@@ -2523,6 +2874,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     fun minimize() {
+        endHoldFastSpeed()
+        isTouchLocked = false
+        binding.unlockOverlay.removeCallbacks(hideUnlockOverlay)
+        binding.unlockOverlay.visibility = View.GONE
         resetBrightness()
         hideSwipeHint()
         with(binding) {
@@ -2530,6 +2885,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             manualOrientationLock = null
             stopBatteryOverlay()
             updateFullscreenClockVisibility()
+            updateStatsOverlay()
             updateOrientationListenerState()
             updateStatusPill()
             applyNightDim()
@@ -2602,6 +2958,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             isMaximized = true
             updateBatteryOverlaySchedule()
             updateFullscreenClockVisibility()
+            updateStatsOverlay()
             updateOrientationListenerState()
             updateStatusPill()
             applyNightDim()
@@ -2834,7 +3191,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                     TwitchApiHelper.getGQLHeaders(requireContext(), true),
                     TwitchApiHelper.getHelixHeaders(requireContext()),
                 )
-                if (!videoId.isNullOrBlank() && (requireContext().prefs().getBoolean(C.PLAYER_GAMES_BUTTON, true) || requireContext().prefs().getBoolean(C.PLAYER_MENU_GAMES, false))) {
+                val wantsChapters = requireContext().prefs().getBoolean(C.PLAYER_GAMES_BUTTON, true) ||
+                    requireContext().prefs().getBoolean(C.PLAYER_MENU_GAMES, false) ||
+                    requireContext().prefs().getBoolean(C.PLAYER_SHOW_CHAPTER_MARKERS, true)
+                if (!videoId.isNullOrBlank() && wantsChapters) {
                     viewModel.loadGamesList(
                         videoId,
                         requireContext().prefs().getString(C.NETWORK_LIBRARY, C.OKHTTP),
@@ -2884,13 +3244,22 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     override fun onDestroyView() {
+        endHoldFastSpeed()
+        isTouchLocked = false
         stopBatteryOverlay()
+        statsJob?.cancel()
+        statsJob = null
+        scrubPreviewJob?.cancel()
+        scrubPreviewJob = null
+        storyboardManager.clear()
         orientationListener?.disable()
         orientationListener = null
         if (manualOrientationLock != null || requireContext().prefs().getBoolean(C.PLAYER_AUTO_FULLSCREEN, true)) {
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         }
         binding.sleepTimerOverlay.removeCallbacks(hideSleepTimerOverlay)
+        binding.unlockOverlay.removeCallbacks(hideUnlockOverlay)
+        binding.doubleTapLeftOverlay.removeCallbacks(hideDoubleTapOverlay)
         super.onDestroyView()
         resetBrightness()
         castContext?.sessionManager?.removeSessionManagerListener(castSessionListener, CastSession::class.java)

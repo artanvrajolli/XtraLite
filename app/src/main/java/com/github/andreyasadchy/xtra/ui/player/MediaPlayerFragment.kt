@@ -176,6 +176,18 @@ class MediaPlayerFragment : PlayerFragment() {
                     setQualityText()
                 }
             }
+
+            override fun onStreamStatusChanged(status: BasePlaybackService.StreamStatus) {
+                if (view != null) {
+                    updateStatusPill(status = status)
+                }
+            }
+
+            override fun onAdAudioStateChanged(mode: String?) {
+                if (view != null) {
+                    updateStatusPill(adAudioMode = mode)
+                }
+            }
         }
         val callback = object : SurfaceHolder.Callback {
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
@@ -246,6 +258,10 @@ class MediaPlayerFragment : PlayerFragment() {
                     playbackService?.player?.let { player ->
                         setPipActions(player.isPlaying)
                     }
+                    updateStatusPill(
+                        status = playbackService?.streamStatus ?: BasePlaybackService.StreamStatus.NORMAL,
+                        adAudioMode = playbackService?.adAudioModeActive
+                    )
                 }
             }
 
@@ -296,7 +312,9 @@ class MediaPlayerFragment : PlayerFragment() {
         }
     }
 
-    override fun getCurrentVolume(): Float = requireContext().prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
+    override fun getCurrentVolume(): Float {
+        return playbackService?.getCurrentVolume() ?: (requireContext().prefs().getInt(C.PLAYER_VOLUME, 100) / 100f)
+    }
 
     override fun getTotalDuration() = playbackService?.player?.duration?.toLong()
 
@@ -366,11 +384,19 @@ class MediaPlayerFragment : PlayerFragment() {
     }
 
     override fun changeVolume(volume: Float) {
-        playbackService?.player?.setVolume(volume, volume)
+        playbackService?.changeVolume(volume)
     }
 
     override fun setSleepTimerFadeScale(scale: Float) {
         playbackService?.setSleepTimerFadeScale(scale)
+    }
+
+    override fun getSessionDataUsageBytes(): Long {
+        return playbackService?.getSessionDataUsageBytes() ?: 0L
+    }
+
+    override fun getPlaybackStatsText(): String {
+        return playbackService?.getPlaybackStatsText() ?: ""
     }
 
     override fun updateProgress() {

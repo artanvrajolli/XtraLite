@@ -76,6 +76,10 @@ class OfflineVideosRepository(
         offlineVideosDao.updatePosition(id, position)
     }
 
+    suspend fun deletePosition(id: Int) = withContext(Dispatchers.IO) {
+        offlineVideosDao.deletePosition(id)
+    }
+
     suspend fun deletePositions() = withContext(Dispatchers.IO) {
         offlineVideosDao.deletePositions()
     }

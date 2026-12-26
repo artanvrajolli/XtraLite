@@ -2,9 +2,14 @@ package com.github.andreyasadchy.xtra.util
 
 import android.content.ContentResolver
 import android.content.Context
+import android.os.Environment
+import android.os.StatFs
 import android.provider.DocumentsContract
 import androidx.core.content.edit
 import androidx.core.net.toUri
+import com.github.andreyasadchy.xtra.XtraApp
+import com.github.andreyasadchy.xtra.model.VideoPosition
+import com.github.andreyasadchy.xtra.model.ui.Game
 import com.github.andreyasadchy.xtra.model.ui.OfflineVideo
 import com.github.andreyasadchy.xtra.repository.OfflineVideosRepository
 import com.github.andreyasadchy.xtra.util.m3u8.PlaylistUtils
@@ -12,10 +17,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Calendar
+import kotlin.time.Instant
 
 object PassiveFeatures {
 
-    private const val CHANNEL_SPEEDS_PREFS = "channel_speeds"
+    private const val LEGACY_CHANNEL_SPEEDS_PREFS = "channel_speeds"
+    const val CHANNEL_SPEED_PREFIX = "channel_speed_"
     const val WATCHED_THRESHOLD_RATIO = 0.90
     const val COMPLETED_THRESHOLD_RATIO = 0.95
     const val RESUME_REWIND_MIN_PAUSE_MS = 5_000L
@@ -94,16 +101,28 @@ object PassiveFeatures {
         }
     }
 
+    fun channelSpeedPrefKey(channelKey: String): String {
+        return "$CHANNEL_SPEED_PREFIX${channelKey.lowercase()}"
+    }
+
     fun getChannelSpeed(context: Context, channelKey: String?): Float {
         val prefs = context.prefs()
         val fallback = prefs.getFloat(C.PLAYER_SPEED, 1f)
         if (!prefs.getBoolean(C.PLAYER_REMEMBER_CHANNEL_SPEED, true) || channelKey.isNullOrBlank()) {
             return fallback
         }
-        val channelPrefs = context.getSharedPreferences(CHANNEL_SPEEDS_PREFS, Context.MODE_PRIVATE)
+        val key = channelSpeedPrefKey(channelKey)
+        if (prefs.contains(key)) {
+            return prefs.getFloat(key, fallback)
+        }
+        // Transparent one-time migration from legacy separate SharedPreferences file so backups include speeds.
+        val legacyPrefs = context.getSharedPreferences(LEGACY_CHANNEL_SPEEDS_PREFS, Context.MODE_PRIVATE)
         val normalized = channelKey.lowercase()
-        return if (channelPrefs.contains(normalized)) {
-            channelPrefs.getFloat(normalized, fallback)
+        return if (legacyPrefs.contains(normalized)) {
+            val speed = legacyPrefs.getFloat(normalized, fallback)
+            prefs.edit { putFloat(key, speed) }
+            legacyPrefs.edit { remove(normalized) }
+            speed
         } else {
             fallback
         }
@@ -112,12 +131,83 @@ object PassiveFeatures {
     fun saveChannelSpeed(context: Context, channelKey: String?, speed: Float) {
         val prefs = context.prefs()
         if (prefs.getBoolean(C.PLAYER_REMEMBER_CHANNEL_SPEED, true) && !channelKey.isNullOrBlank()) {
-            context.getSharedPreferences(CHANNEL_SPEEDS_PREFS, Context.MODE_PRIVATE).edit {
-                putFloat(channelKey.lowercase(), speed)
+            prefs.edit {
+                putFloat(channelSpeedPrefKey(channelKey), speed)
             }
         } else {
             prefs.edit { putFloat(C.PLAYER_SPEED, speed) }
         }
+    }
+
+    suspend fun setVideoWatched(context: Context, videoId: String?, durationSeconds: Int?, watched: Boolean) {
+        val id = videoId?.toLongOrNull() ?: return
+        val repo = (context.applicationContext as XtraApp).xtraModule.playerRepository
+        if (watched) {
+            val durMs = (durationSeconds?.takeIf { it > 0 }?.times(1000L)) ?: return
+            repo.saveVideoPosition(VideoPosition(id, durMs))
+        } else {
+            repo.deleteVideoPosition(id)
+        }
+    }
+
+    suspend fun setOfflineVideoWatched(context: Context, offlineVideoId: Int, durationMs: Long?, watched: Boolean) {
+        val repo = (context.applicationContext as XtraApp).xtraModule.offlineVideosRepository
+        if (watched) {
+            val durMs = durationMs?.takeIf { it > 0L } ?: return
+            repo.updatePosition(offlineVideoId, durMs)
+        } else {
+            repo.deletePosition(offlineVideoId)
+        }
+    }
+
+    /**
+     * Checks an HLS media playlist text for active Twitch stitched-ad markers at the live edge,
+     * mirroring ExoPlayerService.checkPlaylist for the MediaPlayer fallback engine.
+     */
+    fun hasTwitchAdMarkers(mediaPlaylistText: String): Boolean {
+        if (mediaPlaylistText.isBlank()) return false
+        var lastExtInfTitle: String? = null
+        var lastProgramDateTimeMs: Long? = null
+        val adRanges = mutableListOf<Pair<Long, Long>>()
+
+        mediaPlaylistText.lineSequence().forEach { rawLine ->
+            val line = rawLine.trim()
+            when {
+                line.startsWith("#EXTINF:") -> {
+                    val afterComma = line.substringAfter(',', "").trim()
+                    lastExtInfTitle = afterComma.substringBefore('|').trim()
+                }
+                line.startsWith("#EXT-X-PROGRAM-DATE-TIME:") -> {
+                    val iso = line.substringAfter("#EXT-X-PROGRAM-DATE-TIME:").trim()
+                    Instant.parseOrNull(iso)?.toEpochMilliseconds()?.let { lastProgramDateTimeMs = it }
+                }
+                line.startsWith("#EXT-X-DATERANGE:") -> {
+                    val isAdRange = line.contains("ID=\"stitched-ad-") ||
+                            line.contains("CLASS=\"twitch-stitched-ad\"") ||
+                            line.contains("X-TV-TWITCH-AD-")
+                    if (isAdRange) {
+                        val startIso = Regex("START-DATE=\"([^\"]+)\"").find(line)?.groupValues?.get(1)
+                        val startMs = startIso?.let { Instant.parseOrNull(it)?.toEpochMilliseconds() }
+                        if (startMs != null) {
+                            val endIso = Regex("END-DATE=\"([^\"]+)\"").find(line)?.groupValues?.get(1)
+                            val endMs = endIso?.let { Instant.parseOrNull(it)?.toEpochMilliseconds() }
+                                ?: Regex("(?:PLANNED-)?DURATION=([0-9.]+)").find(line)?.groupValues?.get(1)?.toDoubleOrNull()?.let {
+                                    startMs + (it * 1000.0).toLong()
+                                }
+                            if (endMs != null) {
+                                adRanges.add(startMs to endMs)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (lastExtInfTitle == "Amazon" || lastExtInfTitle == "Adform" || lastExtInfTitle == "DCM") {
+            return true
+        }
+        val pdt = lastProgramDateTimeMs ?: return false
+        return adRanges.any { (start, end) -> pdt in start..<end }
     }
 
     /** Deletes an offline video's media files (when [keepFiles] is false) and its database row. */
@@ -241,5 +331,67 @@ object PassiveFeatures {
     fun isDownloadExpired(downloadDateMs: Long?, maxAgeDays: Int, nowMs: Long): Boolean {
         if (downloadDateMs == null || maxAgeDays <= 0) return false
         return nowMs - downloadDateMs >= maxAgeDays * 86_400_000L
+    }
+
+    /**
+     * Splits a 0..200% volume setting into player gain (0f..1f) and LoudnessEnhancer gain in millibels (0..1500 mB).
+     */
+    fun splitVolumeAndBoost(percent: Int): Pair<Float, Int> {
+        val clamped = percent.coerceIn(0, 200)
+        return if (clamped <= 100) {
+            (clamped / 100f) to 0
+        } else {
+            1f to ((clamped - 100) * 15)
+        }
+    }
+
+    /** Returns the active chapter at [positionMs], or null if [chapters] is empty. */
+    fun findChapterAtPosition(chapters: List<Game>?, positionMs: Long): Game? {
+        if (chapters.isNullOrEmpty()) return null
+        val sorted = chapters.filter { it.vodPosition != null }.sortedBy { it.vodPosition }
+        return sorted.lastOrNull { (it.vodPosition?.toLong() ?: 0L) <= positionMs } ?: sorted.firstOrNull()
+    }
+
+    data class StorageSummary(
+        val downloadCount: Int,
+        val usedBytes: Long,
+        val freeBytes: Long,
+    )
+
+    suspend fun computeDownloadStorageSummary(
+        context: Context,
+        offlineVideosRepository: OfflineVideosRepository,
+    ): StorageSummary = withContext(Dispatchers.IO) {
+        val videos = offlineVideosRepository.getDownloadedList()
+        val seenDirs = mutableSetOf<String>()
+        var totalUsed = 0L
+        videos.forEach { video ->
+            val url = video.url
+            var size = 0L
+            if (!url.isNullOrBlank() && url.toUri().scheme != ContentResolver.SCHEME_CONTENT) {
+                val file = File(url)
+                if (file.exists()) {
+                    if (url.endsWith(".m3u8")) {
+                        val dir = file.parentFile
+                        if (dir != null && seenDirs.add(dir.absolutePath)) {
+                            size = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                        }
+                    } else {
+                        size = file.length()
+                    }
+                }
+            }
+            if (size <= 0L && video.bytes > 0L) {
+                size = video.bytes
+            }
+            totalUsed += size
+        }
+        val freeBytes = try {
+            val dir = context.getExternalFilesDir(".downloads") ?: Environment.getDataDirectory()
+            StatFs(dir.absolutePath).availableBytes
+        } catch (_: Exception) {
+            0L
+        }
+        StorageSummary(videos.size, totalUsed, freeBytes)
     }
 }

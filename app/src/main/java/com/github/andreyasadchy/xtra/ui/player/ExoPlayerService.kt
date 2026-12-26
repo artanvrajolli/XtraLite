@@ -14,10 +14,15 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.Icon
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.audiofx.DynamicsProcessing
+import android.media.audiofx.LoudnessEnhancer
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.text.format.Formatter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -134,6 +139,10 @@ class ExoPlayerService : BasePlaybackService() {
     private var showStreamNotificationSeekbar = true
 
     private var dynamicsProcessing: DynamicsProcessing? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var currentVolumePercent = 100
+    private var audioDeviceCallback: AudioDeviceCallback? = null
+    private var pausedByHeadsetDisconnectAtMs = 0L
     private var sleepTimer: Timer? = null
     private var sleepTimerEndTime = 0L
     private var sleepTimerFadeJob: Job? = null
@@ -211,6 +220,7 @@ class ExoPlayerService : BasePlaybackService() {
     private fun create(restorePauseState: Boolean) {
         if (!created) {
             created = true
+            currentVolumePercent = prefs().getInt(C.PLAYER_VOLUME, 100).coerceIn(0, 200)
             showStreamNotificationSeekbar = prefs().getBoolean(C.PLAYER_SHOW_STREAM_NOTIFICATION_SEEKBAR, true)
             val playerListener = object : Player.Listener {
                 override fun onAudioSessionIdChanged(audioSessionId: Int) {
@@ -218,9 +228,17 @@ class ExoPlayerService : BasePlaybackService() {
                         it.release()
                         dynamicsProcessing = null
                     }
+                    loudnessEnhancer?.let {
+                        try {
+                            it.release()
+                        } catch (_: Exception) {
+                        }
+                        loudnessEnhancer = null
+                    }
                     if (prefs().getBoolean(C.PLAYER_AUDIO_COMPRESSOR, false)) {
                         reinitializeDynamicsProcessing(audioSessionId)
                     }
+                    applyEffectiveVolume()
                 }
 
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -641,6 +659,11 @@ class ExoPlayerService : BasePlaybackService() {
                 }
 
                 override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
+                        pausedByHeadsetDisconnectAtMs = SystemClock.elapsedRealtime()
+                    } else if (playWhenReady) {
+                        pausedByHeadsetDisconnectAtMs = 0L
+                    }
                     if (type == VIDEO || type == OFFLINE_VIDEO) {
                         if (!playWhenReady) {
                             if (pausedAtElapsedMs == 0L) {
@@ -2193,7 +2216,7 @@ class ExoPlayerService : BasePlaybackService() {
                         }.build()
                     )
                 )
-                player.volume = (prefs().getInt(C.PLAYER_VOLUME, 100) / 100f) * sleepTimerFadeMultiplier
+                player.volume = PassiveFeatures.splitVolumeAndBoost(prefs().getInt(C.PLAYER_VOLUME, 100)).first * sleepTimerFadeMultiplier
                 player.setPlaybackSpeed(1f)
                 player.skipSilenceEnabled = false
                 player.prepare()
@@ -2229,13 +2252,32 @@ class ExoPlayerService : BasePlaybackService() {
         applyEffectiveVolume()
     }
 
+    private fun updateLoudnessEnhancer(gainMb: Int) {
+        val activePlayer = secondaryPlayer ?: player
+        val sessionId = activePlayer?.audioSessionId ?: return
+        if (sessionId == androidx.media3.common.C.AUDIO_SESSION_ID_UNSET || sessionId == 0) return
+        try {
+            if (gainMb > 0) {
+                if (loudnessEnhancer == null) {
+                    loudnessEnhancer = LoudnessEnhancer(sessionId)
+                }
+                loudnessEnhancer?.setTargetGain(gainMb)
+                loudnessEnhancer?.enabled = true
+            } else {
+                loudnessEnhancer?.enabled = false
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun applyEffectiveVolume() {
-        val base = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
+        val (base, boostMb) = PassiveFeatures.splitVolumeAndBoost(currentVolumePercent)
         val fade = sleepTimerFadeMultiplier
         val secondary = secondaryPlayer
         if (secondary != null) {
             secondary.volume = base * fade
             player?.volume = 0f
+            updateLoudnessEnhancer(if (fade >= 0.99f) boostMb else 0)
         } else {
             val adScale = when {
                 hidden || proxyMediaPlaylist || videoSwapActive -> 0f
@@ -2244,7 +2286,54 @@ class ExoPlayerService : BasePlaybackService() {
                 else -> 1f
             }
             player?.volume = base * fade * adScale
+            updateLoudnessEnhancer(if (fade >= 0.99f && adScale >= 0.99f) boostMb else 0)
         }
+    }
+
+    fun getPlaybackStatsText(): String {
+        val p = secondaryPlayer ?: player ?: return ""
+        val vf = p.videoFormat
+        val af = p.audioFormat
+        val lines = mutableListOf<String>()
+        val qualityLabel = quality?.name ?: ""
+        if (vf != null) {
+            val fps = if (vf.frameRate > 0f) " @ %.1f fps".format(vf.frameRate) else ""
+            lines.add("Video: ${vf.width}x${vf.height}$fps${if (qualityLabel.isNotBlank()) " ($qualityLabel)" else ""}")
+        } else if (qualityLabel.isNotBlank()) {
+            lines.add("Mode: $qualityLabel")
+        }
+        val vCodec = vf?.codecs ?: vf?.sampleMimeType?.substringAfter('/')
+        val aCodec = af?.codecs ?: af?.sampleMimeType?.substringAfter('/')
+        if (!vCodec.isNullOrBlank() || !aCodec.isNullOrBlank()) {
+            lines.add("Codecs: ${vCodec ?: "-"} / ${aCodec ?: "-"}")
+        }
+        val bitrate = vf?.bitrate?.takeIf { it > 0 } ?: quality?.bitrate?.takeIf { it > 0 }
+        if (bitrate != null) {
+            val mbps = bitrate / 1_000_000.0
+            lines.add("Bitrate: ${if (mbps >= 1.0) "%.2f Mbps".format(mbps) else "${bitrate / 1000} kbps"}")
+        }
+        val bufferSec = (p.bufferedPosition - p.currentPosition).coerceAtLeast(0L) / 1000.0
+        val dropped = p.videoDecoderCounters?.droppedBufferCount ?: 0
+        lines.add("Buffer: %.1fs · Dropped: %d".format(bufferSec, dropped))
+        val boostText = if (currentVolumePercent > 100) " · Boost: +${currentVolumePercent - 100}%" else ""
+        lines.add("Speed: %.2fx%s".format(p.playbackParameters.speed, boostText))
+        val bytes = getSessionDataUsageBytes()
+        if (bytes > 0L) {
+            lines.add("Data: ${Formatter.formatShortFileSize(this, bytes)}")
+        }
+        return lines.joinToString("\n")
+    }
+
+    private fun isHeadsetDevice(device: AudioDeviceInfo): Boolean {
+        val type = device.type
+        if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+            type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+        ) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER)) return true
+        return false
     }
 
     fun setSleepTimerFadeScale(scale: Float) {
@@ -2341,6 +2430,33 @@ class ExoPlayerService : BasePlaybackService() {
             batteryReceiver = receiver
         } catch (_: Exception) {
         }
+
+        val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        val deviceCallback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                if (removedDevices.any { isHeadsetDevice(it) } && player?.isPlaying == true) {
+                    pausedByHeadsetDisconnectAtMs = SystemClock.elapsedRealtime()
+                }
+            }
+
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                if (addedDevices.any { isHeadsetDevice(it) } &&
+                    prefs().getBoolean(C.PLAYER_HEADSET_AUTO_RESUME, true) &&
+                    pausedByHeadsetDisconnectAtMs > 0L
+                ) {
+                    val elapsed = SystemClock.elapsedRealtime() - pausedByHeadsetDisconnectAtMs
+                    pausedByHeadsetDisconnectAtMs = 0L
+                    if (elapsed <= 30 * 60_000L && player?.playWhenReady == false) {
+                        (secondaryPlayer ?: player)?.play()
+                    }
+                }
+            }
+        }
+        try {
+            audioManager.registerAudioDeviceCallback(deviceCallback, Handler(Looper.getMainLooper()))
+            audioDeviceCallback = deviceCallback
+        } catch (_: Exception) {
+        }
     }
 
     private fun handleNetworkTransportChange(capabilities: NetworkCapabilities) {
@@ -2408,7 +2524,7 @@ class ExoPlayerService : BasePlaybackService() {
         }
     }
 
-    fun getCurrentVolume() = secondaryPlayer?.volume ?: player?.volume
+    fun getCurrentVolume() = currentVolumePercent / 100f
 
     fun togglePause() {
         if (secondaryPlayer != null) {
@@ -2464,12 +2580,8 @@ class ExoPlayerService : BasePlaybackService() {
     }
 
     fun changeVolume(volume: Float) {
-        val secondaryPlayer = secondaryPlayer
-        if (secondaryPlayer != null) {
-            secondaryPlayer.volume = volume * sleepTimerFadeMultiplier
-        } else {
-            player?.volume = volume * sleepTimerFadeMultiplier
-        }
+        currentVolumePercent = (volume * 100f).roundToInt().coerceIn(0, 200)
+        applyEffectiveVolume()
     }
 
     fun getPlaylistTags(mediaPlaylist: Boolean): String? {
@@ -3147,6 +3259,20 @@ class ExoPlayerService : BasePlaybackService() {
             } catch (_: Exception) {
             }
             batteryReceiver = null
+        }
+        audioDeviceCallback?.let {
+            try {
+                (getSystemService(AUDIO_SERVICE) as AudioManager).unregisterAudioDeviceCallback(it)
+            } catch (_: Exception) {
+            }
+            audioDeviceCallback = null
+        }
+        loudnessEnhancer?.let {
+            try {
+                it.release()
+            } catch (_: Exception) {
+            }
+            loudnessEnhancer = null
         }
         sleepTimer?.cancel()
         sleepTimerFadeJob?.cancel()

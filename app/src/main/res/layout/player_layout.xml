@@ -330,6 +330,17 @@
             app:tint="@android:color/white"
             tools:visibility="visible" />
 
+        <ImageButton
+            android:id="@+id/screenLock"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:background="@android:color/transparent"
+            android:contentDescription="@string/screen_lock"
+            android:src="@drawable/baseline_lock_24"
+            android:visibility="gone"
+            app:tint="@android:color/white"
+            tools:visibility="visible" />
+
     </LinearLayout>
 
     <LinearLayout
@@ -461,6 +472,51 @@
         tools:text="12:16" />
 
     <LinearLayout
+        android:id="@+id/scrubPreviewContainer"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_above="@id/bottomLayout"
+        android:layout_alignParentStart="true"
+        android:layout_marginBottom="46dp"
+        android:background="@drawable/swipe_overlay_background"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:padding="4dp"
+        android:visibility="gone">
+
+        <ImageView
+            android:id="@+id/scrubPreviewImage"
+            android:layout_width="160dp"
+            android:layout_height="90dp"
+            android:importantForAccessibility="no"
+            android:scaleType="centerCrop"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/scrubPreviewTime"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:textColor="@android:color/white"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            tools:text="1:23:45" />
+
+        <TextView
+            android:id="@+id/scrubPreviewChapter"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxWidth="160dp"
+            android:maxLines="1"
+            android:textColor="#CCFFFFFF"
+            android:textSize="11sp"
+            android:visibility="gone"
+            tools:text="Just Chatting" />
+
+    </LinearLayout>
+
+    <LinearLayout
         android:id="@+id/bottomLayout"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -473,7 +529,10 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginEnd="5dp"
-            android:layout_marginBottom="5dp" />
+            android:layout_marginBottom="5dp"
+            app:ad_marker_color="#CCFFFFFF"
+            app:ad_marker_width="2dp"
+            app:played_ad_marker_color="#99FFFFFF" />
 
     </LinearLayout>
 

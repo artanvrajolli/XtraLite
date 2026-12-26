@@ -15,16 +15,22 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.Icon
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.media.audiofx.DynamicsProcessing
+import android.media.audiofx.LoudnessEnhancer
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.text.format.Formatter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.TrafficStats
 import android.net.http.HttpEngine
 import android.net.http.ProxyOptions
 import android.net.wifi.WifiManager
@@ -36,6 +42,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.util.Base64
 import android.view.KeyEvent
@@ -97,6 +104,10 @@ class MediaPlayerService : BasePlaybackService() {
     private var showStreamNotificationSeekbar = true
 
     private var dynamicsProcessing: DynamicsProcessing? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var currentVolumePercent = 100
+    private var audioDeviceCallback: AudioDeviceCallback? = null
+    private var pausedByHeadsetDisconnectAtMs = 0L
     private var sleepTimer: Timer? = null
     private var sleepTimerEndTime = 0L
     private var sleepTimerFadeJob: Job? = null
@@ -111,6 +122,17 @@ class MediaPlayerService : BasePlaybackService() {
     private var lowBatteryPausedTriggered = false
     private var pendingDeleteOfflineVideoId: Int? = null
     private var completionHandled = false
+    var streamStatus = StreamStatus.NORMAL
+        private set
+    private var bufferingPillJob: Job? = null
+    private var offlineReconnectJob: Job? = null
+    private var adAudioActive = false
+    var adAudioModeActive: String? = null
+        private set
+    private var adPollJob: Job? = null
+    private var dataUsageJob: Job? = null
+    private var sessionBytes = 0L
+    private var lastTrafficUidBytes = -1L
 
     var seekPosition: Long? = null
     var startPlayer = true
@@ -140,6 +162,8 @@ class MediaPlayerService : BasePlaybackService() {
         fun updateVideoInfo()
         fun changeSurfaceVisibility(visible: Boolean) {}
         fun onQualityChanged() {}
+        fun onStreamStatusChanged(status: StreamStatus) {}
+        fun onAdAudioStateChanged(mode: String?) {}
     }
 
     var serviceListener: Listener? = null
@@ -152,6 +176,7 @@ class MediaPlayerService : BasePlaybackService() {
     private fun create(restorePauseState: Boolean) {
         if (!created) {
             created = true
+            currentVolumePercent = prefs().getInt(C.PLAYER_VOLUME, 100).coerceIn(0, 200)
             showStreamNotificationSeekbar = prefs().getBoolean(C.PLAYER_SHOW_STREAM_NOTIFICATION_SEEKBAR, true)
             val rewindMs = (prefs().getString(C.PLAYER_REWIND, "10")?.toLongOrNull() ?: 10) * 1000
             val fastForwardMs = (prefs().getString(C.PLAYER_FORWARD, "10")?.toLongOrNull() ?: 10) * 1000
@@ -344,6 +369,14 @@ class MediaPlayerService : BasePlaybackService() {
                 } else {
                     startPlayer = true
                 }
+                bufferingPillJob?.cancel()
+                bufferingPillJob = null
+                offlineReconnectJob?.cancel()
+                offlineReconnectJob = null
+                if (streamStatus != StreamStatus.NORMAL) {
+                    updateStreamStatus(StreamStatus.NORMAL)
+                }
+                applyEffectiveVolume()
                 updateMetadata()
                 updatePlayingState()
                 playerListener?.onPrepared(player)
@@ -363,18 +396,39 @@ class MediaPlayerService : BasePlaybackService() {
             }
             player.setOnInfoListener { player, what, extra ->
                 when (what) {
-                    MediaPlayer.MEDIA_INFO_BUFFERING_START, MediaPlayer.MEDIA_INFO_BUFFERING_END -> {
+                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> {
+                        updatePlaybackState()
+                        updateNotification()
+                        if (type == STREAM && streamStatus == StreamStatus.NORMAL && prefs().getBoolean(C.PLAYER_STREAM_STATUS_PILL, true)) {
+                            bufferingPillJob?.cancel()
+                            bufferingPillJob = lifecycleScope.launch {
+                                delay(2000.milliseconds)
+                                if (streamStatus == StreamStatus.NORMAL) {
+                                    updateStreamStatus(StreamStatus.BUFFERING)
+                                }
+                            }
+                        }
+                    }
+                    MediaPlayer.MEDIA_INFO_BUFFERING_END -> {
+                        bufferingPillJob?.cancel()
+                        bufferingPillJob = null
+                        if (streamStatus == StreamStatus.BUFFERING) {
+                            updateStreamStatus(StreamStatus.NORMAL)
+                        }
                         updatePlaybackState()
                         updateNotification()
                     }
                 }
-                playerListener?.onError(player, what, extra)
+                playerListener?.onInfo(player, what, extra)
                 return@setOnInfoListener true
             }
             player.setOnVideoSizeChangedListener { player, width, height ->
-                playerListener?.onError(player, width, height)
+                playerListener?.onVideoSizeChanged(player, width, height)
             }
             player.setOnErrorListener { player, what, extra ->
+                if (type == STREAM && prefs().getBoolean(C.PLAYER_STREAM_STATUS_PILL, true) && streamStatus == StreamStatus.NORMAL) {
+                    updateStreamStatus(StreamStatus.RECONNECTING)
+                }
                 updatePlaybackState(true)
                 updateNotification()
                 playerListener?.onError(player, what, extra)
@@ -481,8 +535,7 @@ class MediaPlayerService : BasePlaybackService() {
                                     serviceListener?.changeSurfaceVisibility(quality?.name != VideoQuality.AUDIO_ONLY_QUALITY)
                                     player.reset()
                                     player.setDataSource(url)
-                                    val volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
-                                    player.setVolume(volume, volume)
+                                    applyEffectiveVolume()
                                     val params = PlaybackParams()
                                     params.speed = resolvePlaybackSpeed()
                                     player.playbackParams = params
@@ -533,8 +586,7 @@ class MediaPlayerService : BasePlaybackService() {
                                     serviceListener?.changeSurfaceVisibility(quality?.name != VideoQuality.AUDIO_ONLY_QUALITY)
                                     player.reset()
                                     player.setDataSource(this@MediaPlayerService, url.toUri())
-                                    val volume = (prefs().getInt(C.PLAYER_VOLUME, 100) / 100f) * sleepTimerFadeMultiplier
-                                    player.setVolume(volume, volume)
+                                    applyEffectiveVolume()
                                     val params = PlaybackParams()
                                     params.speed = resolvePlaybackSpeed()
                                     player.playbackParams = params
@@ -794,7 +846,12 @@ class MediaPlayerService : BasePlaybackService() {
                         if (isNetworkAvailable) {
                             when {
                                 responseCode == 404 -> {
-                                    serviceListener?.toast(R.string.stream_ended, Toast.LENGTH_LONG)
+                                    if (prefs().getBoolean(C.PLAYER_STREAM_STATUS_PILL, true)) {
+                                        updateStreamStatus(StreamStatus.OFFLINE)
+                                        startOfflineReconnectLoop()
+                                    } else {
+                                        serviceListener?.toast(R.string.stream_ended, Toast.LENGTH_LONG)
+                                    }
                                 }
                                 useCustomProxy && responseCode >= 400 -> {
                                     val host = customProxyList?.getOrNull(currentCustomProxy)?.url?.let {
@@ -804,6 +861,7 @@ class MediaPlayerService : BasePlaybackService() {
                                     if (host != null) {
                                         serviceListener?.toast(getString(R.string.proxy_error, host), Toast.LENGTH_LONG)
                                     }
+                                    updateStreamStatus(StreamStatus.RECONNECTING)
                                     lifecycleScope.launch {
                                         delay(1500.milliseconds)
                                         restartPlayer()
@@ -815,13 +873,18 @@ class MediaPlayerService : BasePlaybackService() {
                                     if (host != null) {
                                         serviceListener?.toast(getString(R.string.proxy_error, host), Toast.LENGTH_LONG)
                                     }
+                                    updateStreamStatus(StreamStatus.RECONNECTING)
                                     lifecycleScope.launch {
                                         delay(1500.milliseconds)
                                         restartPlayer()
                                     }
                                 }
                                 else -> {
-                                    serviceListener?.toast(R.string.player_error, Toast.LENGTH_SHORT)
+                                    if (prefs().getBoolean(C.PLAYER_STREAM_STATUS_PILL, true)) {
+                                        updateStreamStatus(StreamStatus.RECONNECTING)
+                                    } else {
+                                        serviceListener?.toast(R.string.player_error, Toast.LENGTH_SHORT)
+                                    }
                                     lifecycleScope.launch {
                                         delay(1500.milliseconds)
                                         restartPlayer()
@@ -865,8 +928,7 @@ class MediaPlayerService : BasePlaybackService() {
                             serviceListener?.changeSurfaceVisibility(quality?.name != VideoQuality.AUDIO_ONLY_QUALITY)
                             player.reset()
                             player.setDataSource(url)
-                            val volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
-                            player.setVolume(volume, volume)
+                            applyEffectiveVolume()
                             val params = PlaybackParams()
                             params.speed = prefs().getFloat(C.PLAYER_SPEED, 1f)
                             player.playbackParams = params
@@ -1066,8 +1128,7 @@ class MediaPlayerService : BasePlaybackService() {
                                             serviceListener?.changeSurfaceVisibility(quality?.name != VideoQuality.AUDIO_ONLY_QUALITY)
                                             player.reset()
                                             player.setDataSource(url)
-                                            val volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
-                                            player.setVolume(volume, volume)
+                                            applyEffectiveVolume()
                                             val params = PlaybackParams()
                                             params.speed = resolvePlaybackSpeed()
                                             player.playbackParams = params
@@ -1199,8 +1260,7 @@ class MediaPlayerService : BasePlaybackService() {
                             serviceListener?.changeSurfaceVisibility(quality?.name != VideoQuality.AUDIO_ONLY_QUALITY)
                             player.reset()
                             player.setDataSource(url)
-                            val volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
-                            player.setVolume(volume, volume)
+                            applyEffectiveVolume()
                             val params = PlaybackParams()
                             params.speed = resolvePlaybackSpeed()
                             player.playbackParams = params
@@ -1337,8 +1397,7 @@ class MediaPlayerService : BasePlaybackService() {
                     serviceListener?.changeSurfaceVisibility(quality?.name != VideoQuality.AUDIO_ONLY_QUALITY)
                     player.reset()
                     player.setDataSource(url)
-                    val volume = prefs().getInt(C.PLAYER_VOLUME, 100) / 100f
-                    player.setVolume(volume, volume)
+                    applyEffectiveVolume()
                     val params = PlaybackParams()
                     params.speed = resolvePlaybackSpeed()
                     player.playbackParams = params
@@ -1419,6 +1478,7 @@ class MediaPlayerService : BasePlaybackService() {
 
     fun restartPlayer() {
         lifecycleScope.launch {
+            stopAdPolling()
             loadStream(restart = true)
         }
     }
@@ -1829,10 +1889,187 @@ class MediaPlayerService : BasePlaybackService() {
         }
     }
 
+    private fun updateLoudnessEnhancer(gainMb: Int) {
+        val sessionId = player?.audioSessionId ?: return
+        if (sessionId == 0) return
+        try {
+            if (gainMb > 0) {
+                if (loudnessEnhancer == null) {
+                    loudnessEnhancer = LoudnessEnhancer(sessionId)
+                }
+                loudnessEnhancer?.setTargetGain(gainMb)
+                loudnessEnhancer?.enabled = true
+            } else {
+                loudnessEnhancer?.enabled = false
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun applyEffectiveVolume() {
+        val (base, boostMb) = PassiveFeatures.splitVolumeAndBoost(currentVolumePercent)
+        val adScale = when {
+            adAudioActive && adAudioModeActive == "mute" -> 0f
+            adAudioActive && adAudioModeActive == "dim" -> 0.2f
+            else -> 1f
+        }
+        val effective = base * sleepTimerFadeMultiplier * adScale
+        player?.setVolume(effective, effective)
+        updateLoudnessEnhancer(if (sleepTimerFadeMultiplier >= 0.99f && adScale >= 0.99f) boostMb else 0)
+    }
+
+    fun getCurrentVolume(): Float = currentVolumePercent / 100f
+
+    fun changeVolume(volume: Float) {
+        currentVolumePercent = (volume * 100f).roundToInt().coerceIn(0, 200)
+        applyEffectiveVolume()
+    }
+
+    fun getPlaybackStatsText(): String {
+        val p = player ?: return ""
+        val lines = mutableListOf<String>()
+        val qualityLabel = quality?.name ?: ""
+        val w = try { p.videoWidth } catch (_: Exception) { 0 }
+        val h = try { p.videoHeight } catch (_: Exception) { 0 }
+        if (w > 0 && h > 0) {
+            lines.add("Video: ${w}x${h}${if (qualityLabel.isNotBlank()) " ($qualityLabel)" else ""}")
+        } else if (qualityLabel.isNotBlank()) {
+            lines.add("Mode: $qualityLabel")
+        }
+        val bitrate = quality?.bitrate?.takeIf { it > 0 }
+        if (bitrate != null) {
+            val mbps = bitrate / 1_000_000.0
+            lines.add("Bitrate: ${if (mbps >= 1.0) "%.2f Mbps".format(mbps) else "${bitrate / 1000} kbps"}")
+        }
+        val speed = try { p.playbackParams.speed } catch (_: Exception) { 1f }
+        val boostText = if (currentVolumePercent > 100) " · Boost: +${currentVolumePercent - 100}%" else ""
+        lines.add("Engine: MediaPlayer · Speed: %.2fx%s".format(speed, boostText))
+        val bytes = getSessionDataUsageBytes()
+        if (bytes > 0L) {
+            lines.add("Data: ${Formatter.formatShortFileSize(this, bytes)}")
+        }
+        return lines.joinToString("\n")
+    }
+
+    private fun isHeadsetDevice(device: AudioDeviceInfo): Boolean {
+        val type = device.type
+        if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+            type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+        ) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER)) return true
+        return false
+    }
+
     fun setSleepTimerFadeScale(scale: Float) {
         sleepTimerFadeMultiplier = scale.coerceIn(0f, 1f)
-        val volume = (prefs().getInt(C.PLAYER_VOLUME, 100) / 100f) * sleepTimerFadeMultiplier
-        player?.setVolume(volume, volume)
+        applyEffectiveVolume()
+    }
+
+    private fun updateStreamStatus(status: StreamStatus) {
+        streamStatus = status
+        serviceListener?.onStreamStatusChanged(status)
+    }
+
+    private fun startOfflineReconnectLoop() {
+        if (offlineReconnectJob?.isActive == true) return
+        val login = channelLogin ?: return
+        offlineReconnectJob = lifecycleScope.launch {
+            val deadline = SystemClock.elapsedRealtime() + 30 * 60_000L
+            while (isActive && SystemClock.elapsedRealtime() < deadline) {
+                delay(15_000L)
+                val isLive = try {
+                    val networkLibrary = prefs().getString(C.NETWORK_LIBRARY, C.OKHTTP)
+                    val gqlHeaders = TwitchApiHelper.getGQLHeaders(this@MediaPlayerService)
+                    val resp = xtraModule.graphQLRepository.loadViewerCount(networkLibrary, gqlHeaders, login)
+                    resp.data?.user?.stream?.id != null
+                } catch (_: Exception) {
+                    false
+                }
+                if (isLive) {
+                    updateStreamStatus(StreamStatus.RECONNECTING)
+                    restartPlayer()
+                    break
+                }
+            }
+            offlineReconnectJob = null
+        }
+    }
+
+    private fun startAdPollingIfNeeded() {
+        if (type != STREAM) return
+        val mode = prefs().getString(C.PLAYER_AD_AUDIO_MODE, "mute") ?: "mute"
+        if (mode == "off") {
+            stopAdPolling()
+            return
+        }
+        val mediaPlaylistUrl = quality?.url?.takeIf { it.startsWith("http") } ?: return
+        if (adPollJob?.isActive == true) return
+        adPollJob = lifecycleScope.launch {
+            while (isActive) {
+                val activeMode = prefs().getString(C.PLAYER_AD_AUDIO_MODE, "mute") ?: "mute"
+                if (activeMode == "off") {
+                    stopAdPolling()
+                    break
+                }
+                val isAd = try {
+                    withContext(Dispatchers.IO) {
+                        xtraModule.okHttpClient.value.newCall(Request.Builder().url(mediaPlaylistUrl).build()).executeAsync().use { response ->
+                            if (response.isSuccessful) {
+                                PassiveFeatures.hasTwitchAdMarkers(response.body.string())
+                            } else false
+                        }
+                    }
+                } catch (_: Exception) {
+                    false
+                }
+                if (isAd != adAudioActive || (isAd && adAudioModeActive != activeMode)) {
+                    adAudioActive = isAd
+                    adAudioModeActive = if (isAd) activeMode else null
+                    applyEffectiveVolume()
+                    serviceListener?.onAdAudioStateChanged(adAudioModeActive)
+                }
+                delay(6_000L)
+            }
+        }
+    }
+
+    private fun stopAdPolling() {
+        adPollJob?.cancel()
+        adPollJob = null
+        if (adAudioActive || adAudioModeActive != null) {
+            adAudioActive = false
+            adAudioModeActive = null
+            applyEffectiveVolume()
+            serviceListener?.onAdAudioStateChanged(null)
+        }
+    }
+
+    private fun sampleDataUsage(playing: Boolean) {
+        if (type == OFFLINE_VIDEO) {
+            lastTrafficUidBytes = -1L
+            return
+        }
+        val current = TrafficStats.getUidRxBytes(Process.myUid())
+        if (current == TrafficStats.UNSUPPORTED.toLong() || current < 0L) return
+        if (playing) {
+            val prev = lastTrafficUidBytes
+            if (prev >= 0L && current > prev) {
+                sessionBytes += (current - prev)
+            }
+            lastTrafficUidBytes = current
+        } else {
+            lastTrafficUidBytes = -1L
+        }
+    }
+
+    fun getSessionDataUsageBytes(): Long {
+        if (player?.isPlaying == true) {
+            sampleDataUsage(true)
+        }
+        return sessionBytes
     }
 
     fun applyResumeRewindIfNeeded() {
@@ -1914,6 +2151,41 @@ class MediaPlayerService : BasePlaybackService() {
                 ContextCompat.RECEIVER_NOT_EXPORTED
             )
             batteryReceiver = receiver
+        } catch (_: Exception) {
+        }
+
+        val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        val deviceCallback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                if (removedDevices.any { isHeadsetDevice(it) } && player?.isPlaying == true) {
+                    if (prefs().getBoolean(C.PLAYER_HANDLE_AUDIO_BECOMING_NOISY, true)) {
+                        pausedByHeadsetDisconnectAtMs = SystemClock.elapsedRealtime()
+                        player?.pause()
+                        updatePlayingState()
+                        playerListener?.onIsPlayingChanged()
+                    }
+                }
+            }
+
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                if (addedDevices.any { isHeadsetDevice(it) } &&
+                    prefs().getBoolean(C.PLAYER_HEADSET_AUTO_RESUME, true) &&
+                    pausedByHeadsetDisconnectAtMs > 0L
+                ) {
+                    val elapsed = SystemClock.elapsedRealtime() - pausedByHeadsetDisconnectAtMs
+                    pausedByHeadsetDisconnectAtMs = 0L
+                    if (elapsed <= 30 * 60_000L && player?.isPlaying == false) {
+                        applyResumeRewindIfNeeded()
+                        player?.start()
+                        updatePlayingState()
+                        playerListener?.onIsPlayingChanged()
+                    }
+                }
+            }
+        }
+        try {
+            audioManager.registerAudioDeviceCallback(deviceCallback, Handler(Looper.getMainLooper()))
+            audioDeviceCallback = deviceCallback
         } catch (_: Exception) {
         }
     }
@@ -2117,6 +2389,22 @@ class MediaPlayerService : BasePlaybackService() {
         player?.let { player ->
             if (player.isPlaying) {
                 pausedAtElapsedMs = 0L
+                sampleDataUsage(true)
+                if (type != OFFLINE_VIDEO && dataUsageJob?.isActive != true) {
+                    dataUsageJob = lifecycleScope.launch {
+                        while (isActive) {
+                            delay(2_000L)
+                            if (this@MediaPlayerService.player?.isPlaying == true) {
+                                sampleDataUsage(true)
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                }
+                if (type == STREAM) {
+                    startAdPollingIfNeeded()
+                }
                 if (savePositionTimer == null && type != STREAM) {
                     savePositionTimer = Timer().apply {
                         scheduleAtFixedRate(30000, 30000) {
@@ -2129,6 +2417,12 @@ class MediaPlayerService : BasePlaybackService() {
                 stopServiceTimer?.cancel()
                 stopServiceTimer = null
             } else {
+                sampleDataUsage(false)
+                dataUsageJob?.cancel()
+                dataUsageJob = null
+                stopAdPolling()
+                offlineReconnectJob?.cancel()
+                offlineReconnectJob = null
                 if ((type == VIDEO || type == OFFLINE_VIDEO) && pausedAtElapsedMs == 0L) {
                     pausedAtElapsedMs = SystemClock.elapsedRealtime()
                 }
@@ -2259,8 +2553,26 @@ class MediaPlayerService : BasePlaybackService() {
             }
             batteryReceiver = null
         }
+        audioDeviceCallback?.let {
+            try {
+                (getSystemService(AUDIO_SERVICE) as AudioManager).unregisterAudioDeviceCallback(it)
+            } catch (_: Exception) {
+            }
+            audioDeviceCallback = null
+        }
+        loudnessEnhancer?.let {
+            try {
+                it.release()
+            } catch (_: Exception) {
+            }
+            loudnessEnhancer = null
+        }
         sleepTimer?.cancel()
         sleepTimerFadeJob?.cancel()
+        bufferingPillJob?.cancel()
+        offlineReconnectJob?.cancel()
+        adPollJob?.cancel()
+        dataUsageJob?.cancel()
         wifiLock?.release()
         player?.release()
         session?.release()

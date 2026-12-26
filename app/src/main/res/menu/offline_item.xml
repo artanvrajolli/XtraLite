@@ -21,6 +21,10 @@
         android:title="@string/share"
         android:visible="false" />
     <item
+        android:id="@+id/markWatched"
+        android:title="@string/mark_watched"
+        android:visible="false" />
+    <item
         android:id="@+id/delete"
         android:title="@string/delete" />
 </menu>

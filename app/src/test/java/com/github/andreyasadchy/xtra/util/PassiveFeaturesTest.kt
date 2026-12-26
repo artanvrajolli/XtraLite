@@ -1,5 +1,6 @@
 package com.github.andreyasadchy.xtra.util
 
+import com.github.andreyasadchy.xtra.model.ui.Game
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -82,5 +83,123 @@ class PassiveFeaturesTest {
         assertFalse(PassiveFeatures.isDownloadExpired(sixDaysAgo, 7, now))
         assertFalse(PassiveFeatures.isDownloadExpired(sevenDaysAgo, 0, now))
         assertFalse(PassiveFeatures.isDownloadExpired(null, 7, now))
+    }
+
+    @Test
+    fun channelSpeedPrefKeyUsesDefaultPrefsPrefix() {
+        assertEquals("channel_speed_shroud", PassiveFeatures.channelSpeedPrefKey("Shroud"))
+        assertEquals("channel_speed_12345", PassiveFeatures.channelSpeedPrefKey("12345"))
+    }
+
+    @Test
+    fun detectsTwitchAdMarkersInHlsMediaPlaylist() {
+        val normalLive = """
+            #EXTM3U
+            #EXT-X-PROGRAM-DATE-TIME:2026-12-26T00:00:10.000Z
+            #EXTINF:2.000,live
+            seg1.ts
+        """.trimIndent()
+        assertFalse(PassiveFeatures.hasTwitchAdMarkers(normalLive))
+
+        val amazonExtInf = """
+            #EXTM3U
+            #EXTINF:2.000,live
+            seg1.ts
+            #EXTINF:2.000,Amazon|12345
+            ad1.ts
+        """.trimIndent()
+        assertTrue(PassiveFeatures.hasTwitchAdMarkers(amazonExtInf))
+
+        val activeDateRange = """
+            #EXTM3U
+            #EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-12-26T00:00:00.000Z",DURATION=30.0
+            #EXT-X-PROGRAM-DATE-TIME:2026-12-26T00:00:15.000Z
+            #EXTINF:2.000,
+            ad2.ts
+        """.trimIndent()
+        assertTrue(PassiveFeatures.hasTwitchAdMarkers(activeDateRange))
+
+        val expiredDateRange = """
+            #EXTM3U
+            #EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-12-26T00:00:00.000Z",DURATION=30.0
+            #EXT-X-PROGRAM-DATE-TIME:2026-12-26T00:00:45.000Z
+            #EXTINF:2.000,live
+            live3.ts
+        """.trimIndent()
+        assertFalse(PassiveFeatures.hasTwitchAdMarkers(expiredDateRange))
+    }
+
+    @Test
+    fun splitVolumeAndBoostHandlesStandardAndBoostRange() {
+        assertEquals(0f to 0, PassiveFeatures.splitVolumeAndBoost(-10))
+        assertEquals(0f to 0, PassiveFeatures.splitVolumeAndBoost(0))
+        assertEquals(0.5f to 0, PassiveFeatures.splitVolumeAndBoost(50))
+        assertEquals(1f to 0, PassiveFeatures.splitVolumeAndBoost(100))
+        assertEquals(1f to 750, PassiveFeatures.splitVolumeAndBoost(150))
+        assertEquals(1f to 1500, PassiveFeatures.splitVolumeAndBoost(200))
+        assertEquals(1f to 1500, PassiveFeatures.splitVolumeAndBoost(250))
+    }
+
+    @Test
+    fun findChapterAtPositionSelectsActiveChapter() {
+        val chapters = listOf(
+            Game(id = "2", name = "Valorant", vodPosition = 600_000),
+            Game(id = "1", name = "Just Chatting", vodPosition = 0),
+            Game(id = "3", name = "Counter-Strike 2", vodPosition = 1_800_000),
+        )
+        assertNull(PassiveFeatures.findChapterAtPosition(null, 1000L))
+        assertNull(PassiveFeatures.findChapterAtPosition(emptyList(), 1000L))
+        assertEquals("Just Chatting", PassiveFeatures.findChapterAtPosition(chapters, 0L)?.name)
+        assertEquals("Just Chatting", PassiveFeatures.findChapterAtPosition(chapters, 599_999L)?.name)
+        assertEquals("Valorant", PassiveFeatures.findChapterAtPosition(chapters, 600_000L)?.name)
+        assertEquals("Valorant", PassiveFeatures.findChapterAtPosition(chapters, 1_200_000L)?.name)
+        assertEquals("Counter-Strike 2", PassiveFeatures.findChapterAtPosition(chapters, 2_500_000L)?.name)
+    }
+
+    @Test
+    fun storyboardManagerDerivesInfoJsonParsesSpecAndComputesTiles() {
+        val stripUrl = "https://static-cdn.jtvnw.net/v1/abc/storyboards/12345-strip-0.jpg"
+        assertEquals(
+            "https://static-cdn.jtvnw.net/v1/abc/storyboards/12345-info.json",
+            StoryboardManager.deriveInfoJsonUrl(stripUrl)
+        )
+        assertNull(StoryboardManager.deriveInfoJsonUrl("https://example.com/thumb.jpg"))
+
+        val json = """
+            [
+              {"quality":"high","width":320,"height":180,"count":20,"rows":2,"cols":5,"interval":10,"images":["h0.jpg","h1.jpg"]},
+              {"quality":"low","width":160,"height":90,"count":20,"rows":2,"cols":5,"interval":10,"images":["l0.jpg","l1.jpg"]}
+            ]
+        """.trimIndent()
+        val spec = StoryboardManager.parseStoryboardSpecs(json, "https://cdn.example/sb/")
+        assertNotNull(spec)
+        assertEquals(160, spec!!.width)
+        assertEquals(90, spec.height)
+        assertEquals(listOf("https://cdn.example/sb/l0.jpg", "https://cdn.example/sb/l1.jpg"), spec.imageUrls)
+
+        // Frame 0 -> sheet 0, row 0, col 0
+        val t0 = StoryboardManager.tileForPosition(spec, 0L, 200_000L)!!
+        assertEquals("https://cdn.example/sb/l0.jpg", t0.imageUrl)
+        assertEquals(0, t0.x)
+        assertEquals(0, t0.y)
+
+        // Frame 7 (70s) -> sheet 0, row 1, col 2
+        val t7 = StoryboardManager.tileForPosition(spec, 75_000L, 200_000L)!!
+        assertEquals("https://cdn.example/sb/l0.jpg", t7.imageUrl)
+        assertEquals(320, t7.x)
+        assertEquals(90, t7.y)
+
+        // Frame 11 (110s) -> sheet 1 (perSheet = 10), row 0, col 1
+        val t11 = StoryboardManager.tileForPosition(spec, 110_000L, 200_000L)!!
+        assertEquals("https://cdn.example/sb/l1.jpg", t11.imageUrl)
+        assertEquals(160, t11.x)
+        assertEquals(0, t11.y)
+
+        // Fallback strip (1x10 vertical strip, no fixed interval)
+        val fallback = StoryboardManager.fallbackStripSpec(stripUrl)
+        val mid = StoryboardManager.tileForPosition(fallback, 50_000L, 100_000L)!!
+        assertEquals(stripUrl, mid.imageUrl)
+        assertEquals(0, mid.x)
+        assertEquals(5, mid.y)
     }
 }
